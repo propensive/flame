@@ -1700,6 +1700,21 @@ object Tests extends Suite(m"Flame Tests"):
 
           case _ => false
 
+      // A line which fails to type takes its generated render line down with it: the binding has
+      // no type, so the exhibit's `Presentable` is ambiguous. Only the user's own error is told.
+      test(m"a rejected line reports no error from its generated render line"):
+        isolated:
+          val repl = exhibiting
+          repl.react(0, t"trait Scale { type Result }")
+          repl.react(1, t"def scaled(using scale: Scale): scale.Result = ???")
+          repl.react(2, t"scaled")
+
+      . assert:
+          case Repl.Reply.Rejected(_, _, _, blocks) =>
+            blocks.contains(t"Scale") && !blocks.contains(t"Presentable")
+
+          case _ => false
+
       test(m"a bytecode listing is a table per method, with its names demangled"):
         isolated:
           exhibiting.react

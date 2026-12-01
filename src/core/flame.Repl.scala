@@ -2866,14 +2866,28 @@ class Repl[version <: Scalac.Versions]
     val prefix: Optional[Int] =
       if firstCode.ends(firstUser) then firstCode.length - firstUser.length else Unset
 
-    raw.map: (notice: Notice) =>
-      val mapped: Optional[Span] =
+    val mapped: List[(Notice, Notice)] = raw.map: (notice: Notice) =>
+      val span: Optional[Span] =
         if notice.file != file then Unset
         else prefix.let: (prefix: Int) =>
           notice.span.let: (span: Span) =>
             Repl.userSpan(span, bodyLine, layout.indent, prefix, userLines)
 
-      notice.copy(span = mapped)
+      (notice, notice.copy(span = span))
+
+    // A line which fails to type leaves its binding without a type, and the generated line that
+    // renders the binding (see `renderInto`) then fails too, in terms the user never wrote: an
+    // ambiguity among `Presentable` instances, say. That error is a consequence and not a
+    // finding, so an error on a generated line after the user's text is dropped when the text
+    // itself has one. Alone it is kept, as the only account of the failure there is.
+    def consequent(notice: Notice): Boolean =
+      notice.importance == Importance.Error && notice.file == file &&
+        notice.span.lay(false)(_.startLine.lay(false)(_.n0 >= bodyLine + userLines))
+
+    val located: Boolean = mapped.exists: (_, notice) =>
+      notice.importance == Importance.Error && notice.span.present
+
+    mapped.filter { (notice, _) => !(located && consequent(notice)) }.map(_(1))
 
   // ── Missing-given advice ─────────────────────────────────────────────────────────────────────
   // Soundness explains a missing given — which givens would have done, and what each of those
