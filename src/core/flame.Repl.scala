@@ -2881,13 +2881,13 @@ class Repl[version <: Scalac.Versions]
     // finding, so an error on a generated line after the user's text is dropped when the text
     // itself has one. Alone it is kept, as the only account of the failure there is.
     def consequent(notice: Notice): Boolean =
-      notice.importance == Importance.Error && notice.file == file
-      && notice.span.lay(false)(_.startLine.lay(false)(_.n0 >= bodyLine + userLines))
+      notice.importance == Importance.Error && notice.file == file &&
+        notice.span.lay(false)(_.startLine.lay(false)(_.n0 >= bodyLine + userLines))
 
     val located: Boolean = mapped.exists: (_, notice) =>
       notice.importance == Importance.Error && notice.span.present
 
-    mapped.filter((notice, _) => !(located && consequent(notice))).map(_(1))
+    mapped.filter { (notice, _) => !(located && consequent(notice)) }.map(_(1))
 
   // ── Missing-given advice ─────────────────────────────────────────────────────────────────────
   // Soundness explains a missing given — which givens would have done, and what each of those
