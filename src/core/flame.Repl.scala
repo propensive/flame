@@ -535,7 +535,7 @@ object Repl:
     var errors     = false
     var firstError = code.length
 
-    reporter.removeBufferedMessages(using context).foreach: diagnostic =>
+    reporter.removeBufferedMessages.foreach: diagnostic =>
       if diagnostic.level >= DottyInterfaces.Diagnostic.ERROR then
         errors = true
 
