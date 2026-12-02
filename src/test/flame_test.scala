@@ -2009,7 +2009,7 @@ object Tests extends Suite(m"Flame Tests"):
           (interface.failure, texts(interface.transcript()))
 
       . assert: (failure, shown) =>
-          failure == t"[↯/f.17.2.1] No session named 'work'" && shown.contains(failure.or(t"-"))
+          failure == t"↯/f.17.2.1 No session named 'work'" && shown.contains(failure.or(t"-"))
 
       test(m"a failed reply is shown after its bolt code's label"):
         isolated:
@@ -2020,7 +2020,7 @@ object Tests extends Suite(m"Flame Tests"):
           engine.answer(id, Repl.failed(id, bolt, t"the input could not be processed"))
           texts(interface.transcript())
 
-      . assert(_.contains(t"[↯/f.17.1.1] the input could not be processed"))
+      . assert(_.contains(t"↯/f.17.1.1 the input could not be processed"))
 
       test(m"a failure carries the code of the error it is reported on account of"):
         import errorDiagnostics.emptyDiagnostics
