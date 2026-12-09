@@ -2767,7 +2767,9 @@ object Tests extends Suite(m"Flame Tests"):
 
       test(m"a message sent over a UNIX domain socket is answered"):
         isolated:
-          val directory: Path on Linux = temporaryDirectory/Uuid()
+          val directory: Path on Linux =
+            temporaryDirectory/Uuid()(using capricious.Random.secure)
+
           directory.create[Directory]()
           val socketPath: Text = (directory/t"repl.sock").encode
           val service = Opened(Sessions()).serve(socketPath)
@@ -2803,7 +2805,9 @@ object Tests extends Suite(m"Flame Tests"):
 
       test(m"a Session request switches the connection and lists sessions"):
         isolated:
-          val directory: Path on Linux = temporaryDirectory/Uuid()
+          val directory: Path on Linux =
+            temporaryDirectory/Uuid()(using capricious.Random.secure)
+
           directory.create[Directory]()
           val socketPath: Text = (directory/t"repl2.sock").encode
           val sessions = Opened(Sessions())
