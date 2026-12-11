@@ -1789,7 +1789,9 @@ class Repl[version <: Scalac.Versions]
 
   def asyncEnabled: Boolean = asyncMode
 
-  private val out: Path on Linux = unsafely(temporaryDirectory/Uuid())
+  private val out: Path on Linux =
+    unsafely(temporaryDirectory/Uuid()(using capricious.Random.secure))
+
   locally(unsafely(mute[Io.Event](out.create[Directory]())))
 
   // The run-time classloader over `out` (where each line's wrapper `.class` files land) plus any
@@ -2948,7 +2950,7 @@ class Repl[version <: Scalac.Versions]
     mute[Compiler.Event]:
       import strategies.throwUnsafely
       given monitor: Monitor = caps.unsafe.unsafeAssumePure(parasite.unsupervised.orphanMonitor)
-      val scratch: Path on Linux = temporaryDirectory/Uuid()
+      val scratch: Path on Linux = temporaryDirectory/Uuid()(using capricious.Random.secure)
 
       try
         scratch.create[Directory]()
