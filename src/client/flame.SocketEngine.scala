@@ -35,7 +35,6 @@ package flame
 import scala.caps
 
 import soundness.*
-import dysasymptotics.linearEdit
 
 // The terminal client's engine: a flame server at the other end of a socket, spoken to in
 // length-framed BinTEL. Requests go out on the caller's thread; a reader task routes each reply
@@ -50,9 +49,10 @@ object SocketEngine:
 class SocketEngine(duplex: Duplex)(using Monitor, Probate) extends Engine:
   private val nextId: Atomic.Int = Atomic(1)
 
-  // The reply callbacks still awaited, by request id: an atomic cell holding an immutable map, so
-  // a registration and the reader strand's removal cannot interleave.
-  private val callbacks: Atomic.Ref[Map[Int, Repl.Reply -> Unit]] = Atomic.Ref(Map())
+  // The reply callbacks still awaited, by request id: a table written in place behind a lock of
+  // its own, so a registration and the reader strand's removal cannot interleave, and neither
+  // copies the callbacks of the other requests in flight.
+  private val callbacks: Registry.Shared[Int, Repl.Reply -> Unit] = Registry.Shared()
 
   // The one writer: `Duplex.send` leaves serialization to its caller.
   private val writes: Mutex = Mutex()
@@ -65,7 +65,8 @@ class SocketEngine(duplex: Duplex)(using Monitor, Probate) extends Engine:
 
   def request(request: Int => Repl.Request)(reply: Repl.Reply => Unit): Unit =
     val id = nextId.ere(_ + 1)
-    callbacks.revise(_.define(id, caps.unsafe.unsafeAssumePure(reply)))
+    val callback: Repl.Reply -> Unit = caps.unsafe.unsafeAssumePure(reply)
+    callbacks(_.put(id, callback))
     transmit(request(id))
 
   def send(request: Int => Repl.Request): Unit = transmit(request(nextId.ere(_ + 1)))
@@ -100,10 +101,9 @@ class SocketEngine(duplex: Duplex)(using Monitor, Probate) extends Engine:
               case Repl.Reply.Advised(_, _, _, _) => sink(reply)
               case Repl.Reply.Diagnosing(_)       => sink(reply)
               case _ =>
-                // Claimed atomically: the callback is removed and read in one transition, so a
-                // reply can be delivered only once.
-                val callback: Optional[Repl.Reply -> Unit] = callbacks().at(id)
-                callbacks.revise(_.omit(id))
+                // Claimed atomically: the callback is removed and read in one step, under the
+                // table's lock, so a reply can be delivered only once. It is called outside it.
+                val callback: Optional[Repl.Reply -> Unit] = callbacks(_.pull(id, Unset))
                 callback.lay(sink(reply))(_(reply))
 
           read()

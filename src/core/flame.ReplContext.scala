@@ -58,7 +58,11 @@ object ReplContext:
 
   // An atomic cell holding an immutable map, rather than a mutable concurrent map: every update
   // installs a whole new map, so a reader either sees the session's values or does not see the
-  // session at all, and `Map.at` answers with an `Optional` directly.
+  // session at all, and `Map.at` answers with an `Optional` directly. A line may ask from any
+  // thread, any number of times (each reading of the environment or the working directory is a
+  // lookup here), and so asks without taking a lock; the price is that the map, of one entry for
+  // each session a client has reported for, is copied when a connection reports or ends, which
+  // the `linearEdit` import above acknowledges.
   private val registry: Atomic.Ref[Map[Long, Values]] = Atomic.Ref(Map())
 
   def set(session: Long, values: Values): Unit = registry.revise(_.define(session, values))

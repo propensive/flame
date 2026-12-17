@@ -41,7 +41,6 @@ import capricious.*
 import coaxial.*
 import contingency.*
 import denominative.*
-import proscenium.dysasymptotics.{linearEdit, linearSize}
 import gossamer.*
 import hellenism.*
 import hieroglyph.*
@@ -101,8 +100,11 @@ class Sessions[version <: Scalac.Versions]
           classloader: Classloader,
           temporary:   TemporaryDirectory ):
 
-  private var registry: Map[Text, Repl[version]] = Map()
-  private val lock:     Mutex                    = Mutex()
+  // The sessions, by name: a table written in place, so that one is added or forgotten without
+  // the rest being copied. It, `holders` and `anonymous` are read and written under `lock`, which
+  // is what keeps the three in step; each is entered for one operation at a time.
+  private val registry: Registry.Shared[Text, Repl[version]] = Registry.Shared()
+  private val lock:     Mutex                                = Mutex()
 
   // How many connections are on each session, and which sessions were started for a connection
   // that asked for none by name (`create`). Such a session is its connection's own, so it is
@@ -110,58 +112,55 @@ class Sessions[version <: Scalac.Versions]
   // compiler, a class loader and every value its lines made, and one left behind by each client
   // that ever connected is what a long-lived server would otherwise fill up with. A session
   // started under a name somebody chose stays until the server stops, to be joined again.
-  private var holders:   Map[Text, Int]     = Map()
-  private var anonymous: Map[Text, Boolean] = Map()
-  private val quit:     Promise[Unit]            = Promise()
+  private val holders:   Registry.Shared[Text, Int]     = Registry.Shared()
+  private val anonymous: Registry.Shared[Text, Boolean] = Registry.Shared()
+  private val quit:      Promise[Unit]                  = Promise()
 
   // Fulfilled when a connected client sends a `Quit` request; the server host `attend`s it to block
   // until then and shut down cleanly.
   def awaitQuit()(using Monitor): Unit = quit.attend()
 
   // Every session's name, sorted — for the startup display and `/session` tab-completion.
-  def names: List[Text] = lock(registry.keys.to[List].order(_.s))
+  def names: List[Text] = lock(registry(_.keys).to[List].order(_.s))
 
-  def session(name: Text): Optional[Repl[version]] = lock(registry.at(name))
+  def session(name: Text): Optional[Repl[version]] = lock(registry(_.probe(name, Unset)))
 
   // Registers a fresh session under a random animal name not already in use (falling back to a
   // numbered suffix in the astronomically-unlikely event every animal is taken), and returns the
   // name.
   def create(): Text =
     lock:
-      val free: List[Text] = Sessions.animals.filter: animal => !registry.defines(animal)
+      val taken: Set[Text] = registry(_.keys)
+      val free: List[Text] = Sessions.animals.filter: animal => !taken.has(animal)
 
       val name: Text =
         Random.global.shuffle(free).head.or:
           var n = 2
           val base = Random.global.shuffle(Sessions.animals).head.or(t"session")
-          while registry.defines(t"$base$n") do n += 1
+          while taken.has(t"$base$n") do n += 1
           t"$base$n"
 
-      registry = registry.define(name, Repl.make[version](Repl.Prelude.empty, render))
-      anonymous = anonymous.define(name, true)
+      val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, render)
+      registry(_.put(name, repl))
+      anonymous(_.put(name, true))
       name
 
   // Notes that one more connection is on the session `name`.
   private def hold(name: Text): Unit =
-    lock { holders = holders.define(name, holders.at(name).or(0) + 1) }
+    lock { holders { holders => holders.put(name, holders.lookup(name, 0) + 1) } }
 
   // Notes that one connection fewer is on the session `name`, and closes the session if that was
   // the last and nobody named it. The session is forgotten under the lock and closed outside it:
   // closing waits for a compile in flight.
   private def release(name: Text): Unit =
     val abandoned: Optional[Repl[version]] = lock:
-      val remaining: Int = (holders.at(name).or(1) - 1).max(0)
-      holders = holders.define(name, remaining)
+      val remaining: Int = holders: holders =>
+        val fewer: Int = (holders.lookup(name, 1) - 1).max(0)
+        holders.put(name, fewer)
+        fewer
 
-      if remaining > 0 || !anonymous.at(name).or(false) then Unset else
-        val closing: Optional[Repl[version]] = registry.at(name)
-        val kept: List[Text] = registry.keys.to[List].filter(_ != name)
-
-        val remainder: List[(Text, Repl[version])] = kept.flatMap: key =>
-          registry.at(key).lay(Nil) { repl => List(key -> repl) }
-
-        registry = Map(remainder*)
-        closing
+      if remaining > 0 || !anonymous(_.lookup(name, false)) then Unset
+      else registry(_.pull(name, Unset))
 
     abandoned.let(_.dispose())
 
@@ -169,19 +168,20 @@ class Sessions[version <: Scalac.Versions]
   // or `/session` — unless one of that name already exists. `true` when it was created.
   def open(name: Text): Boolean =
     lock:
-      if registry.defines(name) then false
+      if registry(_.holds(name)) then false
       else
-        registry = registry.define(name, Repl.make[version](Repl.Prelude.empty, render))
+        val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, render)
+        registry(_.put(name, repl))
         true
 
   // Closes every session (see `Repl#close`) and forgets them all: without this, each session's
   // warm compiler stays alive for as long as the process does.
   def close(): Unit =
     val closing: List[Repl[version]] = lock:
-      val all = registry.values.to[List]
-      registry = Map()
-      holders = Map()
-      anonymous = Map()
+      val all: List[Repl[version]] = registry(_.values)
+      registry(_.clear())
+      holders(_.clear())
+      anonymous(_.clear())
       all
 
     closing.each(_.dispose())
