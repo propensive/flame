@@ -37,7 +37,7 @@ import scala.caps
 import soundness.*
 
 import classloaders.threadContextClassloader
-import dysasymptotics.{linearEdit, linearSize}
+import dysasymptotics.linearSize
 import filesystemBackends.javaBaseFilesystem
 import internetAccess.online
 import logging.silentLogging
@@ -1931,7 +1931,7 @@ object Tests extends Suite(m"Flame Tests"):
       class FakeEngine extends Engine:
         // Recorded newest-first and reversed when read, so appending is a cons.
         var recorded: List[Repl.Request] = Nil
-        var callbacks: Map[Int, Repl.Reply -> Unit] = Map()
+        val callbacks: Registry.Shared[Int, Repl.Reply -> Unit] = Registry.Shared()
         var sink: Repl.Reply -> Unit = _ => ()
         var next: Int = 0
         var closed: Boolean = false
@@ -1941,7 +1941,9 @@ object Tests extends Suite(m"Flame Tests"):
         def request(request: Int => Repl.Request)(reply: Repl.Reply => Unit): Unit =
           next += 1
           recorded = request(next) :: recorded
-          callbacks = callbacks.define(next, scala.caps.unsafe.unsafeAssumePure(reply))
+          val callback: Repl.Reply -> Unit = scala.caps.unsafe.unsafeAssumePure(reply)
+          val id: Int = next
+          callbacks(_.put(id, callback))
 
         def send(request: Int => Repl.Request): Unit =
           next += 1
@@ -1951,7 +1953,8 @@ object Tests extends Suite(m"Flame Tests"):
           this.sink = scala.caps.unsafe.unsafeAssumePure(sink)
 
         def close(): Unit = closed = true
-        def answer(id: Int, reply: Repl.Reply): Unit = callbacks.at(id).let(_(reply))
+        def answer(id: Int, reply: Repl.Reply): Unit =
+          callbacks(_.probe(id, Unset)).let(_(reply))
         def push(reply: Repl.Reply): Unit = sink(reply)
 
         def submissions: List[Repl.Request.Submit] =
@@ -2202,6 +2205,25 @@ object Tests extends Suite(m"Flame Tests"):
       . assert: (streaming, settled) =>
           streaming == t"rule code output output rule gauge" &&
             settled == t"rule code output output rule other"
+
+      test(m"the chunks a line prints are shown in the order they arrived"):
+        isolated:
+          val (engine, interface) = fresh()
+          interface.handle(Event.Submitted(interface.field.input, t"slow()"))
+          val id = engine.submissions.head.let(_.id).or(0)
+          engine.answer(id, Repl.Reply.Pending(id))
+          engine.push(Repl.Reply.Output(id, t"one\n", Repl.stdoutStream))
+          engine.push(Repl.Reply.Output(id, t"two\n", Repl.stderrStream))
+          engine.push(Repl.Reply.Output(id, t"three\n", Repl.stdoutStream))
+
+          interface.transcript().head.lay(Nil: List[(Text, Boolean)]):
+            case Block.Group(content) =>
+              content.sweep { case Block.Output(text, error, _) => (text, error) }
+
+            case _ =>
+              Nil
+
+      . assert(_ == List((t"one\n", false), (t"two\n", true), (t"three\n", false)))
 
       test(m"editing decorates the prompt at once and asks the engine for the scope"):
         isolated:
