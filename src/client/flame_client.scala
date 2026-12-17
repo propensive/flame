@@ -377,7 +377,7 @@ object Client uses parasite.threads, surveillance.Watcher:
           // Internal: the per-process UNIX-socket REPL server that `connectSocket`/`launchServer`
           // spawns in the background (see `launchServer`). Not a user-facing command — `serve` now
           // serves the web front-end — so it uses a distinct argument the launcher passes itself.
-          case Argument("serve-socket") :: Nil =>
+          case Argument(t"serve-socket") :: Nil =>
             command(serveSocket())
 
           // `flame` — the terminal REPL (connects to, or starts, a background socket server). Bare
@@ -708,26 +708,12 @@ private def socketPaths(directory: Text): List[Text] =
 // `ReplContext`): the invocation's working directory and its environment.
 private case class ClientContext(workingDirectory: Text, environment: List[Repl.Pair])
 
-// The invocation's environment as pairs. Ethereal hands the client's variables over as an opaque
-// `LazyEnvironment` (a `KEY=VALUE` list behind `variable(name)` alone), so the list is read back
-// reflectively; any other `Environment`, or a failure to read, reports nothing, and the server then
-// falls back to the daemon's own environment.
+// The invocation's environment as pairs: every variable, where the environment can enumerate
+// them, as the one Ethereal hands over for the client can. One which cannot reports nothing, and
+// the server then falls back to the daemon's own environment.
 private def environmentPairs(environment: Environment): List[Repl.Pair] =
-  try
-    val field = environment.getClass.getDeclaredField("variables").nn
-    field.setAccessible(true)
-
-    field.get(environment) match
-      // The field holds a `List[Text]`, whose opaque types both erase to the stdlib list and
-      // `String` this matches — the one place the reflective read has to name them.
-      case lines: scala.collection.immutable.List[?] =>
-        val texts: List[Text] = List.from(lines.collect { case line: String => line.tt })
-
-        texts.map(_.cut(t"=", 2)).sweep:
-          case List(key: Text, value: Text) => Repl.Pair(key, value)
-
-      case _ => Nil
-  catch case _: Exception => Nil
+  environment.entries.lay(Nil): entries =>
+    entries.to[List].map { (key, value) => Repl.Pair(key, value) }
 
 private def connectSocket
   ( intent:  SessionIntent,

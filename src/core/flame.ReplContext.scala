@@ -36,6 +36,7 @@ import ambience.*
 import anticipation.*
 import gossamer.*
 import proscenium.*
+import proscenium.dysasymptotics.linearEdit
 import rudiments.*
 import vacuous.*
 
