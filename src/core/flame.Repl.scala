@@ -79,7 +79,7 @@ import pyrocosm.Block
 import pyrocosm.Diversions
 import rudiments.*
 import symbolism.*
-import proscenium.dysasymptotics.{linearEdit, linearSize}
+import proscenium.dysasymptotics.linearSize
 import rudiments.sortingAlgorithms.timsort
 import serpentine.*
 import stratiform.*
@@ -596,7 +596,12 @@ object Repl:
         case '('             => stack = ')' :: stack
         case '['             => stack = ']' :: stack
         case '{'             => stack = '}' :: stack
-        case ')' | ']' | '}' => stack = stack.skip(1)
+
+        case ')' | ']' | '}' =>
+          stack = stack match
+            case _ :: rest => rest
+            case _         => Nil
+
         case _               => ()
 
       i += 1
@@ -1706,11 +1711,10 @@ class Repl[version <: Scalac.Versions]
   // Caches the full member list for each `expr.` base completed on the current line, so the
   // live suggestion and Tab completion filter it instead of recompiling per keystroke. The
   // type of `expr` is fixed within a line, so the cache holds until the next submission,
-  // which clears it. Filled under `mutex`; `@volatile` makes the submit-time clear visible
-  // without re-entering the mutex.
-  @volatile
-  @scala.caps.unsafe.untrackedCaptures
-  private var completionCache: Map[Text, List[Repl.CompletionItem]] = Map()
+  // which clears it. Filled under `mutex`, in place; the table's own lock makes the submit-time
+  // clear visible without re-entering the mutex.
+  private val completionCache: Registry.Shared[Text, List[Repl.CompletionItem]] =
+    Registry.Shared()
 
   // Semantic diagnostics (`-Zsemantic-diagnostics`): a shared `delicious.Reifier` unpickles the
   // TASTy embedded in error messages so their types re-render through stenography, and resolves the
@@ -1726,10 +1730,13 @@ class Repl[version <: Scalac.Versions]
   // textual build reads — the prelude's and the user's imports, and the wrapper objects — because
   // resolving the exports of each wildcard scope through the reifier completes every declaration
   // of that scope (several hundred `$package` classes for `soundness`) the first time. Dropped with
-  // `reifierCache` on `/classload`, since the exports resolve against the classpath.
+  // `reifierCache` on `/classload`, since the exports resolve against the classpath. Kept with
+  // what it was built from, apart: `index`, `imports` and `history` as they were (the prelude's
+  // imports never change), which are compared as they stand rather than gathered into one list
+  // for every type that is rendered.
   @volatile
   @scala.caps.unsafe.untrackedCaptures
-  private var importsCache: Optional[(List[Text], Syntax.Imports)] = Unset
+  private var importsCache: Optional[(Int, List[Text], Sequence[Text], Syntax.Imports)] = Unset
 
   // What the reifier resolved the wildcard imports' exports to, under the import statements they
   // were resolved for: the key of `importsCache` changes with every line, since each adds a
@@ -1755,8 +1762,12 @@ class Repl[version <: Scalac.Versions]
   @scala.caps.unsafe.untrackedCaptures
   private var result: Int = 0
 
+  // The wrapper objects of the lines so far, oldest first: a sequence, so that a line is added
+  // at its end without the rest being copied. Written under `mutex` and read, by `scopeAt` and
+  // `semanticImports`, without it.
+  @volatile
   @scala.caps.unsafe.untrackedCaptures
-  private var history: List[Text] = Nil
+  private var history: Sequence[Text] = Sequence()
 
   @scala.caps.unsafe.untrackedCaptures
   private var seeded: Boolean = false
@@ -1765,17 +1776,21 @@ class Repl[version <: Scalac.Versions]
   // after its compilation. Needed to let a later definition SHADOW an earlier one of the
   // same name: all the history imports sit in a single scope, where two wildcard imports
   // both binding `x` make every use of `x` ambiguous — so each earlier wrapper's import
-  // must exclude the names that a later wrapper re-defines (see `historyImports`).
-  @scala.caps.unsafe.untrackedCaptures
-  private var historyMembers: Map[Text, Set[Text]] = Map()
+  // must exclude the names that a later wrapper re-defines (see `historyImports`). A table
+  // written in place, behind a lock of its own: a wrapper is filed without those before it being
+  // copied, and a reader outside `mutex` sees it filed or not, never half-filed.
+  private val historyMembers: Registry.Shared[Text, Set[Text]] = Registry.Shared()
+
+  // Every name some wrapper exports: what `freeBindingName` may not reuse. Each wrapper's are
+  // added as it is filed, and none is ever taken away, as none is from `historyMembers`.
+  private val historyBound: Registry.Shared[Text, Boolean] = Registry.Shared()
 
   // The wrappers whose members reflection cannot be trusted to have named in full, and which every
   // line therefore imports whether or not it mentions one of them (see `historyImports`): one
   // whose line may define a given, which is used without being named, or a type alias or an inline
   // method, which leave no trace in bytecode (`Repl.unreflected`); one compiled from something
   // other than a line; and one whose reflection failed.
-  @scala.caps.unsafe.untrackedCaptures
-  private var historyOpaque: Map[Text, Boolean] = Map()
+  private val historyOpaque: Registry.Shared[Text, Boolean] = Registry.Shared()
 
   // The history imports of the line being evaluated, which every compile of it uses, and whether
   // a compile of it that fails for want of a given should have advice sought on it; both set by
@@ -1804,7 +1819,8 @@ class Repl[version <: Scalac.Versions]
   // subsequent line's COMPILE classpath (`classpath`, so a later line can `import` from them) and
   // pushed onto the RUN-time classloader's URLs (`replLoader`, so the loaded code can use them).
   @scala.caps.unsafe.untrackedCaptures
-  private var extraEntries: List[Classpath.Entry.Directory | Classpath.Entry.Jar] = Nil
+  private var extraEntries: Sequence[Classpath.Entry.Directory | Classpath.Entry.Jar] =
+    Sequence()
 
   // Async mode (`/set async`): when on, a front-end evaluates each submission on a background
   // worker, acknowledging with a placeholder and delivering the real result out-of-band once it is
@@ -1909,10 +1925,12 @@ class Repl[version <: Scalac.Versions]
   // leave out.
   private def record(name: Text, code: Optional[Text]): Unit =
     val members: Optional[Set[Text]] = wrapperMembers(name)
-    historyMembers = historyMembers.define(name, members.or(Set()))
+    val exported: Set[Text] = members.or(Set())
+    historyMembers(_.put(name, exported))
+    historyBound { bound => exported.each { (member: Text) => bound.put(member, true) } }
 
     if members.absent || code.lay(true)(Repl.unreflected)
-    then historyOpaque = historyOpaque.define(name, true)
+    then historyOpaque(_.put(name, true))
 
     history = history :+ name
 
@@ -1920,11 +1938,13 @@ class Repl[version <: Scalac.Versions]
   // if it is a keyword or a name a prior wrapper (or the prelude seed) already binds — reusing one
   // would shadow it confusingly. Checked against `historyMembers` (each wrapper's reflected
   // exports), so — unlike the compiler-completion probe `Repl.freeName` runs — it costs NO compiler
-  // run. A name bound only by an IMPORT is deliberately reusable: the new binding shadows it
-  // (standard REPL behaviour), exactly as `historyImports`' exclusions arrange between wrappers.
+  // run, and none that grows with the session: the names are kept as they are filed
+  // (`historyBound`). A name bound only by an IMPORT is deliberately reusable: the new binding
+  // shadows it (standard REPL behaviour), exactly as `historyImports`' exclusions arrange between
+  // wrappers.
   private def freeBindingName(base: Text): Text =
-    val bound: Set[Text] = historyMembers.values.fold(Set[Text]())(_ + _)
-    def taken(candidate: Text): Boolean = Repl.allKeywords.has(candidate) || bound.has(candidate)
+    def taken(candidate: Text): Boolean =
+      Repl.allKeywords.has(candidate) || historyBound(_.holds(candidate))
 
     if !taken(base) then base else
       var n = 2
@@ -1951,18 +1971,22 @@ class Repl[version <: Scalac.Versions]
   // appears in the text is a generous test (it may be part of a longer name, or in a string), and
   // errs only by importing a wrapper that was not needed; `evaluate` guards the other way, by
   // trying a line it would reject again with the whole history.
-  private def historyImports(text: Optional[Text] = Unset): List[Text] =
-    val members: Map[Text, Set[Text]] = historyMembers
-    val opaque: Map[Text, Boolean] = historyOpaque
+  private def historyImports(text: Optional[Text] = Unset): List[Text] = narrowedImports(text)(0)
+
+  // The same, with whether any wrapper was left out: whether there is a whole history left to
+  // try. The history is read first, and each wrapper's members as it is come to: a wrapper is
+  // filed before it is added to the history (see `record`), so one that is found there has them.
+  private def narrowedImports(text: Optional[Text]): (List[Text], Boolean) =
     var later: Set[Text] = Set()
     var statements: List[Text] = Nil
+    var narrowed: Boolean = false
 
     history.reverse.each: (name: Text) =>
-      val exported: Set[Text] = members.at(name).or(Set())
+      val exported: Set[Text] = historyMembers(_.lookup(name, Set()))
       val hidden: List[Text] = exported.intersect(later).to[List].order(_.s)
 
       val needed: Boolean = text.lay(true): text =>
-        opaque.at(name).or(false) || exported.to[List].exists: (member: Text) =>
+        historyOpaque(_.holds(name)) || exported.to[List].exists: (member: Text) =>
           !later.has(member) && text.contains(member)
 
       if needed then
@@ -1973,10 +1997,12 @@ class Repl[version <: Scalac.Versions]
             t"import $name.{$exclusions, given, *}"
 
         statements = statement :: statements
+      else
+        narrowed = true
 
       later = later + exported
 
-    statements
+    (statements, narrowed)
 
   // The compile classpath must come from the *same* loader the wrapper objects
   // are run against (`classloader`, below), not from `classloaders.threadContext`:
@@ -1993,7 +2019,7 @@ class Repl[version <: Scalac.Versions]
 
     // The `/classload` entries come last, so the base classpath (the scala library, soundness, …)
     // always resolves first and an added JAR only supplements it.
-    LocalClasspath((entries + extraEntries)*)
+    LocalClasspath((entries + extraEntries.to[List])*)
 
   // The shared reifier for semantic diagnostics, built lazily against the current classpath (its
   // types resolve there). `reifierCache` is cleared by `/classload`, so the next diagnostic
@@ -2021,15 +2047,22 @@ class Repl[version <: Scalac.Versions]
   // #1959), adding each export's target to `direct`, so `Json` reads as `Json` under `import
   // soundness.*` too.
   private def semanticImports(using System): Syntax.Imports = reifierLock:
-    val key: List[Text] =
-      (prelude.imports.map(_.tt) + imports) + history :+ layout.objectName(index)
+    // What the build reads, as it stands now. Each is an immutable value, replaced whole when it
+    // changes, so the cached `Imports` are current exactly when all three are what they were
+    // built from; and comparing them costs nothing that grows with the session unless one has
+    // been replaced by its equal, since each is compared with itself first, and the sequences'
+    // lengths before their elements.
+    val line: Int = index
+    val imported: List[Text] = imports
+    val wrappers: Sequence[Text] = history
 
     def rebuild: Syntax.Imports =
       val built = buildSemanticImports
-      importsCache = (key, built)
+      importsCache = (line, imported, wrappers, built)
       built
 
-    importsCache.lay(rebuild): (cachedKey, cached) => if cachedKey == key then cached else rebuild
+    importsCache.lay(rebuild): (line0, imported0, wrappers0, cached) =>
+      if line0 == line && wrappers0 == wrappers && imported0 == imported then cached else rebuild
 
   private def buildSemanticImports(using System): Syntax.Imports =
     import Syntax.Designator
@@ -3211,7 +3244,7 @@ class Repl[version <: Scalac.Versions]
     val root: Text = body.cut(t".").head.trim
 
     val owner: Optional[Text] =
-      history.reverse.seek: wrapper => historyMembers.at(wrapper).or(Set()).has(root)
+      history.reverse.seek: wrapper => historyMembers(_.lookup(wrapper, Set())).has(root)
 
     owner match
       case wrapper: Text => t"import $wrapper.$body"
@@ -3470,10 +3503,10 @@ class Repl[version <: Scalac.Versions]
     // be rejected so, it is tried again with them all, exactly as every line once was: so a line
     // is never refused for the want of a wrapper it was not given, and the diagnostics of one
     // that is refused are those of the whole session. Only a line that fails pays for both.
-    val narrow: List[Text] = historyImports(line)
+    val (narrow, narrowed) = narrowedImports(line)
 
     try
-      if narrow.size == history.size then attempt(narrow, true)
+      if !narrowed then attempt(narrow, true)
       else attempt(narrow, false) match
         case Built.Complete(_: Outcome.Rejected) => attempt(historyImports(), true)
         case built                               => built
@@ -3765,7 +3798,7 @@ class Repl[version <: Scalac.Versions]
           else
             extraEntries = extraEntries :+ entry
             replLoader.append(entry.javaUrl)  // make it visible to already-running code too
-            completionCache = Map()           // the set of resolvable names has changed
+            completionCache(_.clear())        // the set of resolvable names has changed
             reifierCache = Unset              // rebuild the diagnostics reifier for the classpath
             importsCache = Unset              // its exports resolve against the classpath too
             exportsCache = Unset
@@ -3790,7 +3823,7 @@ class Repl[version <: Scalac.Versions]
 
     // A submission can change the session scope (a new definition, import, or `/set`), so any
     // cached member lists may be stale; drop them.
-    completionCache = Map()
+    completionCache(_.clear())
     pendingAdvice = Unset
 
     def lineOutcome: Built^{onOutput} =
@@ -3908,7 +3941,7 @@ class Repl[version <: Scalac.Versions]
     // fixed within a line; the cache is cleared on the next submission (`interpret`). Shared
     // by member selection (`expr.partial`) and infix completion (`expr partial`).
     def members(base: Text): List[Repl.CompletionItem] =
-      completionCache.at(base).or:
+      completionCache(_.probe(base, Unset)).or:
         val shown: Syntax.Imports = semanticImports
 
         def under(imported: List[Text]): List[Repl.CompletionItem] =
@@ -3917,13 +3950,13 @@ class Repl[version <: Scalac.Versions]
         // The receiver is typed with the earlier lines it mentions (see `historyImports`), and
         // with them all only if that finds nothing; a bare position, below, must see them all,
         // since any name of the session may be what is being typed.
-        val narrow: List[Text] = historyImports(base)
+        val (narrow, narrowed) = narrowedImports(base)
         val found: List[Repl.CompletionItem] = under(narrow)
 
         val items: List[Repl.CompletionItem] =
-          if found.nil && narrow.size < history.size then under(historyImports()) else found
+          if found.nil && narrowed then under(historyImports()) else found
 
-        completionCache = completionCache.define(base, items)
+        completionCache(_.put(base, items))
         items
 
     harlequin.Fragment.memberBase(code, offset) match

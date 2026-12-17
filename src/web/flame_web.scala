@@ -37,7 +37,6 @@ import scala.caps
 import soundness.*
 import classloaders.threadContextClassloader
 import codepages.utf8Codepage
-import dysasymptotics.linearEdit
 import formatting.compactJsonFormatting
 import logging.silentLogging
 import probates.awaitProbate
@@ -138,10 +137,10 @@ object LocalEngine:
 class LocalEngine(sessions: Sessions[3.9])(using Monitor, System, Probate) extends Engine:
   private val nextId: Atomic.Int = Atomic(1)
 
-  // The reply callbacks still awaited, by request id: an atomic cell holding an immutable map, so
-  // a registration and its delivery cannot interleave.
-  private val callbacks: Atomic.Ref[proscenium.Map[Int, Repl.Reply -> Unit]] =
-    Atomic.Ref(proscenium.Map())
+  // The reply callbacks still awaited, by request id: a table written in place behind a lock of
+  // its own, so a registration and its delivery cannot interleave, and neither copies the
+  // callbacks of the other requests in flight.
+  private val callbacks: Registry.Shared[Int, Repl.Reply -> Unit] = Registry.Shared()
 
   @volatile private var sink: Repl.Reply -> Unit = _ => ()
 
@@ -158,10 +157,9 @@ class LocalEngine(sessions: Sessions[3.9])(using Monitor, System, Probate) exten
     case _ =>
       val id = Repl.replyId(reply)
 
-      // Claimed atomically: the callback is removed and read in one transition, so a reply can
-      // be delivered only once.
-      val callback: Optional[Repl.Reply -> Unit] = callbacks().at(id)
-      callbacks.revise(_.omit(id))
+      // Claimed atomically: the callback is removed and read in one step, under the table's
+      // lock, so a reply can be delivered only once. It is called outside it.
+      val callback: Optional[Repl.Reply -> Unit] = callbacks(_.pull(id, Unset))
       callback.lay(sink(reply))(_(reply))
 
   // Answered on a task of its own, as the socket server answers each request, so a keystroke's
@@ -172,7 +170,8 @@ class LocalEngine(sessions: Sessions[3.9])(using Monitor, System, Probate) exten
   // same id, or the callback would never be claimed and the page's entry never settle.
   def request(request: Int => Repl.Request)(reply: Repl.Reply => Unit): Unit =
     val id = nextId.ere(_ + 1)
-    callbacks.revise(_.define(id, caps.unsafe.unsafeAssumePure(reply)))
+    val callback: Repl.Reply -> Unit = caps.unsafe.unsafeAssumePure(reply)
+    callbacks(_.put(id, callback))
     val message: Repl.Request = request(id)
 
     async:

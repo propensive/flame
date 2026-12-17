@@ -35,7 +35,7 @@ package flame
 import pyrocosm.{Action, Block, Control, Event, Hints, Inline, Input, Interface, Language}
 import pyrocosm.{Panel, Token, Tone, hints}
 import soundness.*
-import soundness.dysasymptotics.{linearEdit, linearSize}
+import soundness.dysasymptotics.linearSize
 import soundness.sortingAlgorithms.timsort
 
 // The REPL as a Pyrocosm interface: a transcript of submissions and their results, a prompt,
@@ -169,11 +169,16 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
         hints = Hints(hints.terminal.Occupancy.Inline) )
 
   // The entries whose reply is still to come, by request id, with the output streamed so far.
-  // Atomic cells holding immutable maps: every update installs a whole new map, so a reader sees
-  // an entry or does not, never a half-built one.
-  private val pending: Atomic.Ref[Map[Int, Block]] = Atomic.Ref(Map())
-  private val outputs: Atomic.Ref[Map[Int, List[Block]]] = Atomic.Ref(Map())
-  private val codes:   Atomic.Ref[Map[Int, Block]] = Atomic.Ref(Map())
+  // Tables written in place, each behind a lock of its own: a reader sees an entry or does not,
+  // never a half-built one, and an entry is added or removed without the rest being copied.
+  // They are read and written only under `lock`, below, and each is entered for one operation
+  // at a time, so none is ever entered from inside another's block, or its own.
+  private val pending: Registry.Shared[Int, Block] = Registry.Shared()
+  private val codes:   Registry.Shared[Int, Block] = Registry.Shared()
+
+  // What each has printed so far, the newest chunk first: a line that prints is pushed a chunk
+  // at a time, and a chunk put at the front is not one for which those before it are copied.
+  private val outputs: Registry.Shared[Int, List[Block]] = Registry.Shared()
 
   // The entries whose rejection is to be followed by advice on a missing given (see
   // `Repl#react`): each stays pending, showing its rejection, until the advice settles it.
@@ -184,7 +189,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
   private val diagnosing: Atomic.Ref[List[Int]] = Atomic.Ref(Nil)
 
   // The sessions offered for selection, by their action.
-  private val choices: Atomic.Ref[Map[Text, Action]] = Atomic.Ref(Map())
+  private val choices: Registry.Shared[Text, Action] = Registry.Shared()
 
   // Serializes every mutation of the interface — a keystroke, a reply arriving on the engine's
   // strand, a startup command's continuation — so the transcript and the field are updated by one
@@ -286,31 +291,51 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
     val (output, rest) = printed(content, Nil)
     List(Block.Rule(Block.Side.Above), code) + output + List(Block.Rule(Block.Side.Below)) + rest
 
-  private def entry(id: Int): Block =
-    val code: Block = codes().at(id).or(Block.Code(Language.Scala, Nil))
+  // The submitted line of the entry `id`, as it was last highlighted.
+  private def shown(id: Int): Block = codes(_.probe(id, Unset)).or(Block.Code(Language.Scala, Nil))
+
+  // The entry `id` while its reply is awaited: `code` within its frame, with what the line has
+  // printed so far, and a gauge after it. This is `framed(code, printed + List(gauge))`, built
+  // in one pass from the newest chunk back: it is made again for every chunk that arrives.
+  private def awaiting(id: Int, code: Block): Block =
     val caption: List[Inline] =
       if diagnosing().has(id) then List(Inline.Toned(Tone.Failure, Inline.text(t"diagnosing")))
       else Inline.text(t"evaluating")
 
     val gauge: Block = Block.Gauge(pyrocosm.Status.Indeterminate(), caption)
-    Block.Group(framed(code, outputs().at(id).or(Nil) + List(gauge)))
+    var content: List[Block] = List(Block.Rule(Block.Side.Below), gauge)
+    outputs(_.probe(id, Nil)).each { (output: Block) => content = output :: content }
+    Block.Group(Block.Rule(Block.Side.Above) :: code :: content)
 
-  // An entry as it is shown: the names in it which have a page of documentation link to it.
-  private def replace(id: Int, block: Block): Unit =
-    val settled: Block = Links.resolve(List(block), options.pages).head.or(block)
+  private def entry(id: Int): Block = awaiting(id, shown(id))
 
-    pending().at(id).let: current =>
+  // `blocks` as they are shown: the names in them which have a page of documentation link to it.
+  private def linked(block: Block): Block =
+    Links.resolve(List(block), options.pages).head.or(block)
+
+  // Puts `settled` in the transcript in place of the entry `id`, if it is still awaited.
+  private def install(id: Int, settled: Block): Unit =
+    pending(_.probe(id, Unset)).let: current =>
       transcript.amend: entries =>
         entries.map: (block: Block) => if block eq current then settled else block
 
-      pending.revise(_.define(id, settled))
+      pending(_.put(id, settled))
+
+  private def replace(id: Int, block: Block): Unit = install(id, linked(block))
+
+  // The entry `id`, still awaited, shown again: it has printed more, or is being diagnosed.
+  // Only its code can name anything with a page, so only its code is searched for such names,
+  // and not everything it has printed, which `replace(id, entry(id))` would search each time.
+  private def refresh(id: Int): Unit =
+    if pending(_.holds(id)) then install(id, awaiting(id, linked(shown(id))))
 
   // The reply carries the whole of the run's output itself, so the chunks streamed while it
   // ran are not kept alongside it.
   private def settle(id: Int, blocks: List[Block]): Unit =
-    val code: Block = codes().at(id).or(Block.Code(Language.Scala, Nil))
-    replace(id, Block.Group(framed(code, blocks)))
-    pending.revise(_.omit(id)); outputs.revise(_.omit(id)); codes.revise(_.omit(id))
+    replace(id, Block.Group(framed(shown(id), blocks)))
+    pending(_.discard(id))
+    outputs(_.discard(id))
+    codes(_.discard(id))
     diagnosing.revise(_.filter(_ != id))
 
   // A reply's content as blocks: those it carries, or, from a server rendering text, its text.
@@ -373,9 +398,10 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
   // commands' sequencing.
   private def submit(text: Text, done: () => Unit = () => ()): Unit =
     val build: Int => Repl.Request = (id: Int) =>
-      codes.revise(_.define(id, code(text, Unset)))
+      val line: Block = code(text, Unset)
+      codes(_.put(id, line))
       val block = entry(id)
-      pending.revise(_.define(id, block))
+      pending(_.put(id, block))
       append(block)
       Repl.Request.Submit(id, text)
 
@@ -386,7 +412,8 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
 
           case other =>
             val id = Repl.replyId(other)
-            codes.revise(_.define(id, code(text, other)))
+            val line: Block = code(text, other)
+            codes(_.put(id, line))
 
             // A rejection with advice to come keeps its entry pending, under a gauge: an entry
             // that has settled is history, which the terminal has put beyond amending.
@@ -394,8 +421,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
               val seeking: Block =
                 Block.Gauge(pyrocosm.Status.Indeterminate(), Inline.text(t"seeking advice"))
 
-              val shown: Block = codes().at(id).or(Block.Code(Language.Scala, Nil))
-              replace(id, Block.Group(framed(shown, content(other) + List(seeking))))
+              replace(id, Block.Group(framed(shown(id), content(other) + List(seeking))))
             else
               settle(id, content(other))
 
@@ -403,25 +429,25 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
 
   private def pushed(reply: Repl.Reply): Unit = reply match
     case Repl.Reply.Output(id, chunk, stream) =>
-      outputs.revise: outputs =>
+      // A chunk for an entry which has settled has nowhere to be shown, and is not kept.
+      if pending(_.holds(id)) then
         val block: Block = Block.Output(chunk, error = stream == Repl.stderrStream)
-        outputs.define(id, outputs.at(id).or(Nil) + List(block))
-
-      replace(id, entry(id))
+        outputs { outputs => outputs.put(id, block :: outputs.probe(id, Nil)) }
+        refresh(id)
 
     case Repl.Reply.Pending(_) => ()
 
     case Repl.Reply.Diagnosing(id) =>
-      if pending().defines(id) then
+      if pending(_.holds(id)) then
         diagnosing.revise(id :: _)
-        replace(id, entry(id))
+        refresh(id)
 
     case Repl.Reply.Advising(id) =>
       advising.revise(id :: _)
 
     case Repl.Reply.Advised(id, _, _, _) =>
       advising.revise(_.filter(_ != id))
-      if pending().defines(id) then settle(id, content(reply))
+      if pending(_.holds(id)) then settle(id, content(reply))
 
     case Repl.Reply.Warming(_, done, total) =>
       if done >= total then status.amend(_ => Nil)
@@ -433,7 +459,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
 
     case other =>
       val id = Repl.replyId(other)
-      if pending().defines(id) then settle(id, content(other))
+      if pending(_.holds(id)) then settle(id, content(other))
 
   // ── Sessions ───────────────────────────────────────────────────────────────────────────
 
@@ -442,10 +468,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
       val items: List[Block.Item] = names.map: (name: Text) =>
         // The action for a session is minted once and kept, so a redrawn listing offers the same
         // action object the event will name.
-        val action = choices().at(name).or:
-          val fresh = Action(name)
-          choices.revise(_.define(name, fresh))
-          fresh
+        val action: Action = choices(_.establish(name)(Action(name)))
 
         val label: List[Inline] =
           if name == current then
@@ -567,10 +590,8 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
 
                   val content: List[Inline] =
                     val pieces: List[List[Inline]] = lines.indexed.map: (tokens, ordinal) =>
-                      val break: List[Inline] =
-                        if ordinal == Prim then Nil else List(Inline.Break())
-
-                      break :+ Inline.Snippet(Language.Scala, tokens)
+                      val snippet: Inline = Inline.Snippet(Language.Scala, tokens)
+                      if ordinal == Prim then List(snippet) else List(Inline.Break(), snippet)
 
                     pieces.flat
 
@@ -654,7 +675,11 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
 
     Block.Group(List(echo, Block.Paragraph(List(muted(explanation)))))
 
+  // The field's history is Pyrocosm's, a list with the oldest first and no more than
+  // `options.historyLimit` in it: a line is added at its end by copying it, once for each line
+  // submitted, which is acknowledged here and nowhere else in this file.
   private def remember(text: Text): Unit =
+    import soundness.dysasymptotics.linearEdit
     field.history.amend: history => (history :+ text).keep(options.historyLimit, Rtl)
     options.persist(text)
 
@@ -694,7 +719,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
             submit(text)
 
       case Event.Pressed(action) =>
-        choices().to[List].seek(_(1) == action).let: (name, _) => switchTo(name)
+        choices(_.snapshot()).to[List].seek(_(1) == action).let: (name, _) => switchTo(name)
 
       case Event.Closed => engine.close()
       case _            => ()

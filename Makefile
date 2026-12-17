@@ -106,6 +106,13 @@ bench-help:
 	./mill flame.test.assembly
 	java -cp out/flame/test/assembly.dest/out.jar flame.helpLookup $(ARGS)
 
+# Measure what a line which prints costs the interface showing it, chunk by chunk
+# (`flame.streamedOutput`, src/test/flame_bench.scala). ARGS: `--chunks <n>` (4000), `--entries
+# <m>`, the settled entries the transcript holds beforehand (200), and `--runs <r>` (5).
+bench-output:
+	./mill flame.test.assembly
+	java -cp out/flame/test/assembly.dest/out.jar flame.streamedOutput $(ARGS)
+
 # Check every source against Consequent Style and the project's own rules with flare (the
 # release pinned in etc/tools; `make tools` installs it), as configured in
 # .pyrocosm/flare/config.tel. Findings are warnings, and CI does not run this; PATHS restricts the
@@ -131,4 +138,4 @@ snapshot-prune:
 dev:
 	./mill -w flame.client.compile
 
-.PHONY: bench bench-long bench-help check xek-fetch tools snapshot snapshot-prune assembly release publishLocal run web test test-plain dev install
+.PHONY: bench bench-long bench-help bench-output check xek-fetch tools snapshot snapshot-prune assembly release publishLocal run web test test-plain dev install
