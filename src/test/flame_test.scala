@@ -348,12 +348,23 @@ object Tests extends Suite(m"Flame Tests"):
       test(m"a line that ignores the interruption is left behind, and reported"):
         isolated:
           val repl = Opened(Repl())
-          val line: Text = t"while System.getProperty(\"flame.test.release\") == null do ()"
+          // The properties outlive the test in a JVM which runs the suite again.
+          java.lang.System.clearProperty("flame.test.started")
+          java.lang.System.clearProperty("flame.test.release")
+
+          // The line says when it has begun, and is interrupted only then: an interruption which
+          // arrives after the line is registered and before its thread starts stops it from ever
+          // running, and leaves nothing behind to report.
+          val begin: Text = t"""System.setProperty("flame.test.started", "yes")"""
+          val waiting: Text = t"""System.getProperty("flame.test.release") == null"""
+          val line: Text = t"while { $begin; $waiting } do ()"
+
+          def interrupt(): Int =
+            if java.lang.System.getProperty("flame.test.started") == null then 0
+            else repl.interrupt()(0)
 
           try
-            val reply: Text =
-              interrupted(() => repl.react(1, line), () => repl.interrupt()(0))
-
+            val reply: Text = interrupted(() => repl.react(1, line), () => interrupt())
             (reply.contains(t"has not stopped"), replyText(repl.react(2, t"/interrupt")))
           finally java.lang.System.setProperty("flame.test.release", "yes")
 
