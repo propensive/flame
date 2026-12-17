@@ -492,3 +492,99 @@ def helpLookup(args0: String*): Unit =
     out.println(s"lookup after a new index: ${micros(java.lang.System.nanoTime - again)}")
     out.println(s"  found: ${revised.or(t"nothing")}")
     reader.close()
+
+// A measurement of what a line that prints costs the interface which shows it: a submission is
+// made of a `ReplInterface` whose transcript already holds `--entries` settled ones (200), and
+// `--chunks` chunks of output (4000) are pushed at it, as the engine pushes them while the line
+// runs; then its reply settles it. `make bench-output` runs it. Printed: the time each successive
+// quarter of the chunks took, which is the same for each if a chunk's cost does not grow with
+// those before it; the whole; and the settling. No front-end is attached: what one spends
+// redrawing the entry is not measured.
+@main
+def streamedOutput(args0: String*): Unit =
+  val args: scala.collection.immutable.Seq[String] = args0.stdlib
+  val out = java.lang.System.out.nn
+
+  def number(name: String, default: Int): Int =
+    val index: Int = args.indexOf(name)
+
+    if index < 0 || index + 1 >= args.length then default
+    else args(index + 1).toIntOption.getOrElse(default)
+
+  val chunks: Int = number("--chunks", 4000)
+  val entries: Int = number("--entries", 200)
+  val runs: Int = number("--runs", 5)
+
+  // An engine which answers nothing itself: the replies are the benchmark's to give.
+  class Scripted extends Engine:
+    val callbacks: java.util.HashMap[Int, Repl.Reply -> Unit] = java.util.HashMap()
+    var sink: Repl.Reply -> Unit = _ => ()
+    var next: Int = 0
+
+    def request(request: Int => Repl.Request)(reply: Repl.Reply => Unit): Unit =
+      next += 1
+      val id: Int = next
+      request(id)
+      callbacks.put(id, scala.caps.unsafe.unsafeAssumePure(reply))
+
+    def send(request: Int => Repl.Request): Unit =
+      next += 1
+      request(next)
+
+    def pushed(sink: Repl.Reply => Unit): Unit =
+      this.sink = scala.caps.unsafe.unsafeAssumePure(sink)
+
+    def close(): Unit = ()
+
+    def answer(id: Int, reply: Repl.Reply): Unit =
+      val callback: (Repl.Reply -> Unit) | Null = callbacks.remove(id)
+      if callback != null then callback(reply)
+
+  def millis(nanos: Long): String = "%.1f".format(nanos/1000000.0)
+
+  supervise:
+    def run(report: Boolean): Unit =
+      val engine: Scripted = Scripted()
+
+      val interface: ReplInterface =
+        scala.caps.unsafe.unsafeAssumePure(ReplInterface(engine, ReplInterface.Options()))
+
+      def submit(text: Text): Int =
+        interface.handle(pyrocosm.Event.Submitted(interface.field.input, text))
+        engine.next
+
+      List.range(0, entries).each: number =>
+        val id: Int = submit(t"val v$number = $number")
+        engine.answer(id, Repl.Reply.Failed(id, t"settled"))
+
+      val id: Int = submit(t"printing()")
+      val quarter: Int = (chunks/4).max(1)
+      var quarters: List[Long] = Nil
+      val began: Long = java.lang.System.nanoTime
+      var mark: Long = began
+      var index: Int = 0
+
+      while index < chunks do
+        engine.sink(Repl.Reply.Output(id, t"line $index\n", Repl.stdoutStream))
+        index += 1
+
+        if index%quarter == 0 then
+          val now: Long = java.lang.System.nanoTime
+          quarters = (now - mark) :: quarters
+          mark = now
+
+      val streamed: Long = java.lang.System.nanoTime - began
+      val before: Long = java.lang.System.nanoTime
+      engine.answer(id, Repl.Reply.Failed(id, t"settled"))
+      val settled: Long = java.lang.System.nanoTime - before
+
+      if report then
+        val parts: String = quarters.reverse.map(millis).stdlib.mkString(" ")
+
+        out.println:
+          s"$chunks chunks after $entries entries: ${millis(streamed)} ms (quarters: $parts); "+
+            s"settled in ${millis(settled)} ms; the transcript holds "+
+            s"${interface.transcript().stdlib.length} entries"
+
+    run(false)
+    List.range(0, runs).each { _ => run(true) }
