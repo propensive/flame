@@ -112,7 +112,7 @@ class ScopeInspector(arguments: List[Text]):
 
   // The bindings in scope at `offset` (where `ScopeInspector.marker` sits) in `source`, types
   // rendered against `imports`. Empty on any failure or timeout.
-  def inspect(source: Text, offset: Int, imports: stenography.Imports): List[Repl.ScopeBinding] =
+  def inspect(source: Text, offset: Int, imports: Syntax.Imports): List[Repl.ScopeBinding] =
     val task: juc.Callable[List[Repl.ScopeBinding]] =
       caps.unsafe.unsafeAssumePure: () => run(source, offset, imports)
 
@@ -121,7 +121,7 @@ class ScopeInspector(arguments: List[Text]):
 
   def retire(): Unit = executor.shutdownNow()
 
-  private def run(source: Text, offset: Int, imports: stenography.Imports)
+  private def run(source: Text, offset: Int, imports: Syntax.Imports)
   :   List[Repl.ScopeBinding] =
 
     val uri = jn.URI("file:///flame-scope.scala")
@@ -166,7 +166,7 @@ class ScopeInspector(arguments: List[Text]):
 
   // A context function's parameters are synthetic (`x$1`, `contextual$1`, `evidence$1`): only a
   // name the user could write is reported; the rest are shown by type alone, as a `given` would be.
-  private def render(symbol: Symbol, imports: stenography.Imports)
+  private def render(symbol: Symbol, imports: Syntax.Imports)
     ( using context: Context, quotes: scala.quoted.Quotes )
   :   Repl.ScopeBinding =
 

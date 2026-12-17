@@ -41,10 +41,11 @@ import capricious.*
 import coaxial.*
 import contingency.*
 import denominative.*
-import denominative.dysasymptotics.linearSize
+import proscenium.dysasymptotics.{linearEdit, linearSize}
 import gossamer.*
 import hellenism.*
 import hieroglyph.*
+import murmuration.to
 import obligatory.*
 import parasite.*
 import prepositional.*

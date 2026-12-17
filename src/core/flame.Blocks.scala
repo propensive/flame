@@ -35,7 +35,7 @@ package flame
 import anticipation.*
 import contingency.*
 import denominative.*
-import denominative.dysasymptotics.linearSize
+import proscenium.dysasymptotics.linearSize
 import digression.*
 import gossamer.*
 import hieroglyph.codepages.utf8Codepage

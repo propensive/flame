@@ -37,6 +37,7 @@ import scala.caps
 import soundness.*
 import classloaders.threadContextClassloader
 import codepages.utf8Codepage
+import dysasymptotics.linearEdit
 import formatting.compactJsonFormatting
 import logging.silentLogging
 import probates.awaitProbate

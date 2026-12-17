@@ -44,6 +44,7 @@ import prepositional.*
 import pyrocosm.{Block, Notices}
 import rudiments.*
 import stenography.*
+import stenography.Syntax.Imports
 import tessellate.Flow
 import vacuous.*
 import FlameColours.srgb

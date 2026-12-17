@@ -35,6 +35,7 @@ package flame
 import scala.caps
 
 import soundness.*
+import dysasymptotics.linearEdit
 
 // The terminal client's engine: a flame server at the other end of a socket, spoken to in
 // length-framed BinTEL. Requests go out on the caller's thread; a reader task routes each reply

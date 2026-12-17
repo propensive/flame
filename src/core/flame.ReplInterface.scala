@@ -35,7 +35,7 @@ package flame
 import pyrocosm.{Action, Block, Control, Event, Hints, Inline, Input, Interface, Language}
 import pyrocosm.{Panel, Token, Tone, hints}
 import soundness.*
-import soundness.dysasymptotics.linearSize
+import soundness.dysasymptotics.{linearEdit, linearSize}
 import soundness.sortingAlgorithms.timsort
 
 // The REPL as a Pyrocosm interface: a transcript of submissions and their results, a prompt,

@@ -41,7 +41,7 @@ import java.lang as jl
 import ambience.workingDirectories.javaBaseWorkingDirectory
 import anticipation.*
 import denominative.*
-import denominative.dysasymptotics.linearSize
+import proscenium.dysasymptotics.linearSize
 // `stackTraceTeletype` must be named: it is a given, and a wildcard import does not bring givens
 // into scope. Without it, escapade's generic `Showable`-based `Teletypeable` still applies, so the
 // trace renders — silently unstyled, with no compile error. It lives under
@@ -61,6 +61,7 @@ import hieroglyph.*, textMetrics.uniformMetric
 // top-level class named in the trace), but a trace is only rendered when a submission has already
 // thrown.
 import hyperbole.stackResolutions.tastyStackResolution
+import rudiments.starts
 
 // Renders the stack trace of an exception thrown by user code (under `strategies.throwUnsafely`) to
 // a coloured, truecolor-ANSI listing, for the REPL's `Threw` reply. Uses Soundness `digression`:

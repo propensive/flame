@@ -37,7 +37,7 @@ import scala.caps
 import soundness.*
 
 import classloaders.threadContextClassloader
-import dysasymptotics.linearSize
+import dysasymptotics.{linearEdit, linearSize}
 import filesystemBackends.javaBaseFilesystem
 import internetAccess.online
 import logging.silentLogging

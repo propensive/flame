@@ -70,6 +70,7 @@ import harlequin.*
 import hellenism.*
 import hieroglyph.*
 import inimitable.*
+import murmuration.to
 import parasite.*
 import prepositional.*
 // Named imports only: a wildcard would make `Text is Tel.Decodable` ambiguous with the anchor
@@ -78,7 +79,7 @@ import pyrocosm.Block
 import pyrocosm.Diversions
 import rudiments.*
 import symbolism.*
-import denominative.dysasymptotics.linearSize
+import proscenium.dysasymptotics.{linearEdit, linearSize}
 import rudiments.sortingAlgorithms.timsort
 import serpentine.*
 import stratiform.*
@@ -230,8 +231,8 @@ object Repl:
   def mark(tokens: List[Token], notices: List[Notice]): List[Token] =
     val spans: List[(Span, Int)] = notices.flatMap: (notice: Notice) =>
       val level: Int = notice.importance match
-        case Importance.Error   => 2
-        case Importance.Warning => 1
+        case Compiler.Importance.Error   => 2
+        case Compiler.Importance.Warning => 1
         case _                  => 0
 
       if level == 0 then Nil else notice.span.lay(Nil): (span: Span) => List((span, level))
@@ -845,7 +846,7 @@ object Repl:
   // to text for the wire, abbreviated against `imports` — the session scope — so a completion for a
   // session-defined member reads as the user would write it (`Foo.Bar.type`, not
   // `<empty>.rs$line$3.Foo.Bar.type`), exactly as the result line and diagnostics do.
-  def complete(context: List[Text], code: Text, offset: Int, imports: stenography.Imports)
+  def complete(context: List[Text], code: Text, offset: Int, imports: Syntax.Imports)
     ( using highlight: Highlight )
   :   List[CompletionItem] =
 
@@ -857,7 +858,7 @@ object Repl:
     // completion's own compiler is affected: a submission on the same session still renders
     // its diagnostics semantically.
     given Highlight = new Highlight:
-      def depth: Depth = highlight.depth
+      def depth: Highlight.Depth = highlight.depth
 
       val compilation: Optional[Highlight.Compilation] = highlight.compilation.let: compilation =>
         new Highlight.Compilation:
@@ -1215,21 +1216,45 @@ object Repl:
   // The names a type's rendering may show, each with the address of what it names: every
   // designator anywhere in the trees, by its last name. A name which two different designators
   // share is left out, since the text alone does not say which of them a mention is. The walk
-  // is over the trees as products, so that it needs no case for each kind of node.
+  // names each kind of node, since the lists and ledgers a tree holds are Soundness's own, which
+  // are neither standard-library collections nor products for a walk to find its way through.
   def typeNames(syntaxes: List[Syntax]): Map[Text, Text] =
-    import scala.compiletime.asMatchable
+    var found: List[Syntax.Designator] = Nil
 
-    var found: List[stenography.Designator] = Nil
+    def collect(syntax: Syntax): Unit = syntax match
+      case Syntax.Simple(designator)             => found = designator :: found
+      case Syntax.Value(designator)              => found = designator :: found
+      case Syntax.Symbolic(_)                    => ()
+      case Syntax.Primitive(_)                   => ()
+      case Syntax.Projection(base, _)            => collect(base)
+      case Syntax.Infix(left, _, right)          => collect(left); collect(right)
+      case Syntax.Prefix(_, right)               => collect(right)
+      case Syntax.Suffix(left, _)                => collect(left)
+      case Syntax.Application(left, elements, _) => collect(left); elements.each(collect)
+      case Syntax.Selection(left, _)             => collect(left)
+      case Syntax.Named(_, _, syntax)            => collect(syntax)
+      case Syntax.Sequence(_, syntaxes)          => syntaxes.each(collect)
+      case Syntax.Compound(syntaxes)             => syntaxes.each(collect)
+      case Syntax.Match(scrutinee, cases)        => collect(scrutinee); cases.each(collect)
+      case Syntax.Capturing(base, refs)          => collect(base); refs.let(_.each(collect))
 
-    def collect(value: Any): Unit = value.asMatchable match
-      case designator: stenography.Designator => found = designator :: found
-      case items: Iterable[?]                 => items.iterator.foreach(collect)
-      case product: Product                   => product.productIterator.foreach(collect)
-      case _                                  => ()
+      case Syntax.Structural(syntax, types, terms) =>
+        collect(syntax)
+        types.values.each(collect)
+        terms.values.each(collect)
+
+      case Syntax.Declaration(_, syntaxes, result) =>
+        syntaxes.each(collect)
+        collect(result)
+
+      case Syntax.Function(parameters, _, _, refs, result) =>
+        collect(parameters)
+        refs.each(collect)
+        collect(result)
 
     syntaxes.each(collect)
 
-    val named: List[(Text, Text)] = found.map: (designator: stenography.Designator) =>
+    val named: List[(Text, Text)] = found.map: (designator: Syntax.Designator) =>
       designator.name -> designator.qualified
 
     val unique: List[(Text, Text)] = named.filter: (pair: (Text, Text)) =>
@@ -1327,7 +1352,7 @@ object Repl:
   // compile-free `Repl#freeBindingName`), so it remains only for external callers.
   def freeName(base: Text, context: List[Text])(using Highlight): Text =
     def taken(candidate: Text): Boolean =
-      def completions = complete(context, candidate, candidate.length, stenography.Imports.empty)
+      def completions = complete(context, candidate, candidate.length, Syntax.Imports.empty)
       allKeywords.has(candidate) || completions.exists(_.name == candidate)
 
     if !taken(base) then base else
@@ -1488,7 +1513,7 @@ object Repl:
   // A `def`'s displayed signature: its header, plus the inferred return type when the source omits
   // one (`def f(a: Int) = a` → `def f(a: Int): Int`). Inference typechecks the def applied to
   // `???`s; if that fails (an unusual signature), the header is shown without a return type.
-  def defSignature(line: Text, name: Text, context: List[Text], imports: stenography.Imports)
+  def defSignature(line: Text, name: Text, context: List[Text], imports: Syntax.Imports)
     ( using Highlight )
   :   Text =
 
@@ -1605,7 +1630,8 @@ object Repl:
 
   // Whether a failed compile failed for want of a given, which is what the advice is about.
   def missingGiven(notices: List[Notice]): Boolean = notices.exists: (notice: Notice) =>
-    notice.importance == Importance.Error && notice.message.contains(t"No given instance of type")
+    notice.importance == Compiler.Importance.Error
+    && notice.message.contains(t"No given instance of type")
 
   // ── Priming ──────────────────────────────────────────────────────────────────────────────────
   // The lines a scratch session runs, once per JVM, before anybody's first line (see
@@ -1696,21 +1722,21 @@ class Repl[version <: Scalac.Versions]
   @scala.caps.unsafe.untrackedCaptures
   private var reifierCache: Optional[delicious.Reifier] = Unset
 
-  // The session's `stenography.Imports` (`semanticImports`), memoised against everything its
+  // The session's `Syntax.Imports` (`semanticImports`), memoised against everything its
   // textual build reads — the prelude's and the user's imports, and the wrapper objects — because
   // resolving the exports of each wildcard scope through the reifier completes every declaration
   // of that scope (several hundred `$package` classes for `soundness`) the first time. Dropped with
   // `reifierCache` on `/classload`, since the exports resolve against the classpath.
   @volatile
   @scala.caps.unsafe.untrackedCaptures
-  private var importsCache: Optional[(List[Text], stenography.Imports)] = Unset
+  private var importsCache: Optional[(List[Text], Syntax.Imports)] = Unset
 
   // What the reifier resolved the wildcard imports' exports to, under the import statements they
   // were resolved for: the key of `importsCache` changes with every line, since each adds a
   // wrapper, but the exports change only when an import is added or removed (or the classpath
   // grows), and resolving them is the costly part of rebuilding the `Imports`.
   @scala.caps.unsafe.untrackedCaptures
-  private var exportsCache: Optional[(List[Text], stenography.Imports)] = Unset
+  private var exportsCache: Optional[(List[Text], Syntax.Imports)] = Unset
 
   // Serialises EVERY use of the reifier: its construction, the export resolution that builds
   // `semanticImports`, and the unpickling of a diagnostic's types (`SemanticRender.render`). The
@@ -1994,20 +2020,20 @@ class Repl[version <: Scalac.Versions]
   // the exports of every wildcard scope against the session classpath (`Reifier#imports`, Soundness
   // #1959), adding each export's target to `direct`, so `Json` reads as `Json` under `import
   // soundness.*` too.
-  private def semanticImports(using System): stenography.Imports = reifierLock:
+  private def semanticImports(using System): Syntax.Imports = reifierLock:
     val key: List[Text] =
       (prelude.imports.map(_.tt) + imports) + history :+ layout.objectName(index)
 
-    def rebuild: stenography.Imports =
+    def rebuild: Syntax.Imports =
       val built = buildSemanticImports
       importsCache = (key, built)
       built
 
     importsCache.lay(rebuild): (cachedKey, cached) => if cachedKey == key then cached else rebuild
 
-  private def buildSemanticImports(using System): stenography.Imports =
-    import stenography.Designator
-    // `stenography.Imports` holds stdlib sets, so these are `sci.Set`, not the prelude's opaque
+  private def buildSemanticImports(using System): Syntax.Imports =
+    import Syntax.Designator
+    // `Syntax.Imports` holds stdlib sets, so these are `sci.Set`, not the prelude's opaque
     // `Set` — the seam is explicit since `scala` left `-Yimports`.
     var designators: sci.Set[Designator] = sci.Set()
     var direct:      sci.Set[Designator] = sci.Set()
@@ -2032,11 +2058,11 @@ class Repl[version <: Scalac.Versions]
       if prefix != t"" then prefix.cut(t".") match
         case first :: rest =>
           val nodes: List[Designator] =
-            rest.fuse(List[Designator](Designator.Top(first))):
+            rest.fuse(List[Designator](Designator.top(first))):
               val parents: List[Designator] = state
 
               parents.flatMap: (parent: Designator) =>
-                List(Designator.Term(parent, next), Designator.Type(parent, next))
+                List(Designator.term(parent, next), Designator.member(parent, next))
 
           designators ++= nodes.stdlib
 
@@ -2054,8 +2080,8 @@ class Repl[version <: Scalac.Versions]
       else
         val parent: Designator = Designator(full.keep(dot))
         val name:   Text       = full.skip(dot + 1)
-        direct += Designator.Type(parent, name)
-        direct += Designator.Term(parent, name)
+        direct += Designator.member(parent, name)
+        direct += Designator.term(parent, name)
 
     List(t"scala", t"java.lang", t"scala.Predef", t"scala.collection.immutable").each(wildcard)
 
@@ -2115,13 +2141,13 @@ class Repl[version <: Scalac.Versions]
     // resolution found is kept as it is — above all its `aliases`, the infix type aliases those
     // scopes bring in, without which `Xml of "foo"` is written out as the refinement it expands
     // to. No wildcard imports, no reifier at all.
-    if exportable.isEmpty then stenography.Imports(designators, direct)
+    if exportable.isEmpty then Syntax.Imports(designators, direct)
     else
       val statements: List[Text] = prelude.imports.map(_.tt) + imports
 
-      val resolved: stenography.Imports =
+      val resolved: Syntax.Imports =
         exportsCache.let { (key, cached) => if key == statements then cached else Unset }.or:
-          val fresh: stenography.Imports = semanticReifier.imports(exportable, direct)
+          val fresh: Syntax.Imports = semanticReifier.imports(exportable, direct)
           exportsCache = (statements, fresh)
           fresh
 
@@ -2161,7 +2187,7 @@ class Repl[version <: Scalac.Versions]
 
       // `semanticImports` has already resolved the wildcard scopes' exports (it used to be resolved
       // AGAIN here, for every designator, on every diagnostic).
-      given stenography.Imports = semanticImports
+      given Syntax.Imports = semanticImports
 
       SemanticRender.render(notices, reifier)
 
@@ -2883,11 +2909,11 @@ class Repl[version <: Scalac.Versions]
     // finding, so an error on a generated line after the user's text is dropped when the text
     // itself has one. Alone it is kept, as the only account of the failure there is.
     def consequent(notice: Notice): Boolean =
-      notice.importance == Importance.Error && notice.file == file &&
+      notice.importance == Compiler.Importance.Error && notice.file == file &&
         notice.span.lay(false)(_.startLine.lay(false)(_.n0 >= bodyLine + userLines))
 
     val located: Boolean = mapped.exists: (_, notice) =>
-      notice.importance == Importance.Error && notice.span.present
+      notice.importance == Compiler.Importance.Error && notice.span.present
 
     mapped.filter { (notice, _) => !(located && consequent(notice)) }.map(_(1))
 
@@ -2967,7 +2993,7 @@ class Repl[version <: Scalac.Versions]
       val found: Optional[List[Notice]] =
         try
           val notices: List[Notice] = advice()
-          if notices.exists(_.importance == Importance.Error) then notices else Unset
+          if notices.exists(_.importance == Compiler.Importance.Error) then notices else Unset
         catch case _: Throwable => Unset
 
       safely(sink(found))
@@ -3389,7 +3415,7 @@ class Repl[version <: Scalac.Versions]
         // rejected. The run itself produces no output for a `def`.
         compile(contextImports(line), line, onOutput)(Unset) match
           case deferred @ Built.Deferred(_) =>
-            val shown: stenography.Imports = semanticImports
+            val shown: Syntax.Imports = semanticImports
             val signature: Text = typed(Repl.defSignature(line, defName, context, shown))
             mapRan(deferred): ran => ran.copy(output = t"$signature\n")
 
@@ -3579,7 +3605,7 @@ class Repl[version <: Scalac.Versions]
         record(name, Unset)
         Outcome.Ran(Nil, Unset, t"")
       else
-        Outcome.Rejected(errors.map(Notice(Importance.Error, t"<seed>", _, Unset)))
+        Outcome.Rejected(errors.map(Notice(Compiler.Importance.Error, t"<seed>", _, Unset)))
 
   // The tokens of an import statement after the `import` keyword — the form the user sees and
   // names when removing it. `importKey` canonicalises for matching (whitespace ignored).
@@ -3883,7 +3909,7 @@ class Repl[version <: Scalac.Versions]
     // by member selection (`expr.partial`) and infix completion (`expr partial`).
     def members(base: Text): List[Repl.CompletionItem] =
       completionCache.at(base).or:
-        val shown: stenography.Imports = semanticImports
+        val shown: Syntax.Imports = semanticImports
 
         def under(imported: List[Text]): List[Repl.CompletionItem] =
           safely(typed(Repl.complete(persistent + imported, base, base.length, shown))).or(Nil)
@@ -3924,7 +3950,7 @@ class Repl[version <: Scalac.Versions]
 
             if binding then keywords
             else
-              val shown: stenography.Imports = semanticImports
+              val shown: Syntax.Imports = semanticImports
 
               // Typed within the probe: under `mutex`, as `typed` must be called, and not at all
               // when a later completion has already superseded this one.
@@ -4054,7 +4080,7 @@ class Repl[version <: Scalac.Versions]
         val reifier: Optional[delicious.Reifier] =
           if notices.exists(_.markup.present) then semanticReifier else Unset
 
-        given stenography.Imports = semanticImports
+        given Syntax.Imports = semanticImports
         SemanticRender.blocks(notices, reifier)
 
     def diagnosticsText(notices: List[Notice]): Text =
