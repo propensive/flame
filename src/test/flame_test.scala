@@ -2020,7 +2020,7 @@ object Tests extends Suite(m"Flame Tests"):
           val (engine, interface) = fresh(ReplInterface.Options(session = join))
           interface.start()
           engine.answer(1, Repl.Reply.Session(1, t"work", Nil, Repl.SessionOutcome.Missing))
-          (interface.failure, texts(interface.transcript()))
+          (interface.failure, texts(interface.transcript().to[List]))
 
       . assert: (failure, shown) =>
           failure == t"↯/f.17.2.1 No session named 'work'" && shown.contains(failure.or(t"-"))
@@ -2032,7 +2032,7 @@ object Tests extends Suite(m"Flame Tests"):
           val id = engine.submissions.head.let(_.id).or(0)
           val bolt = FlameBolts(FlameBolts.core, 1, 1)
           engine.answer(id, Repl.failed(id, bolt, t"the input could not be processed"))
-          texts(interface.transcript())
+          texts(interface.transcript().to[List])
 
       . assert(_.contains(t"↯/f.17.1.1 the input could not be processed"))
 
@@ -2057,8 +2057,8 @@ object Tests extends Suite(m"Flame Tests"):
           (during, interface.status(), interface.transcript())
 
       . assert:
-          case (Block.Gauge(_, _) :: Nil, Nil, Nil) => true
-          case _                                    => false
+          case (Sequence(Block.Gauge(_, _)), Sequence(), Sequence()) => true
+          case _                                                     => false
 
       test(m"a rejection with advice to come stays pending until the advice settles it"):
         isolated:
@@ -2071,9 +2071,10 @@ object Tests extends Suite(m"Flame Tests"):
           (during, interface.transcript())
 
       . assert: (during, after) =>
-          during.head.lay(false)(pendingEntry) && texts(during).contains(t"no given") &&
-            !after.head.lay(true)(pendingEntry) && texts(after).contains(t"try this given") &&
-            !texts(after).contains(t"no given")
+          during.head.lay(false)(pendingEntry) && texts(during.to[List]).contains(t"no given") &&
+            !after.head.lay(true)(pendingEntry) &&
+            texts(after.to[List]).contains(t"try this given") &&
+            !texts(after.to[List]).contains(t"no given")
 
       test(m"a Diagnosing push captions the pending entry's gauge until the reply settles it"):
         isolated:
@@ -2086,7 +2087,7 @@ object Tests extends Suite(m"Flame Tests"):
           (before, during, interface.transcript())
 
       . assert: (before, during, after) =>
-          def caption(blocks: List[Block]): Text = blocks.head.lay(t""):
+          def caption(blocks: Sequence[Block]): Text = blocks.head.lay(t""):
             case Block.Group(content) =>
               content.last.lay(t""):
                 case Block.Gauge(_, caption) => texts(List(Block.Paragraph(caption.or(Nil))))
@@ -2097,7 +2098,7 @@ object Tests extends Suite(m"Flame Tests"):
 
           caption(before) == t"evaluating" && caption(during) == t"diagnosing" &&
             pendingEntry(during.head.or(Block.Group(Nil))) &&
-            !after.head.lay(true)(pendingEntry) && texts(after).contains(t"not found")
+            !after.head.lay(true)(pendingEntry) && texts(after.to[List]).contains(t"not found")
 
       test(m"a trailing blank line is stripped from a submission"):
         isolated:
@@ -2136,7 +2137,7 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert: entries =>
           entries.size == 1 && !entries.head.lay(false)(pendingEntry) &&
-            texts(entries).contains(t"at once")
+            texts(entries.to[List]).contains(t"at once")
 
       test(m"the reply settles the entry in place"):
         isolated:
@@ -2149,7 +2150,7 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert: entries =>
           entries.size == 1 && !entries.head.lay(false)(pendingEntry) &&
-            texts(entries).contains(t"res0: Int = 2")
+            texts(entries.to[List]).contains(t"res0: Int = 2")
 
       test(m"an asynchronous run streams its output before its reply fills the entry"):
         isolated:
@@ -2167,13 +2168,13 @@ object Tests extends Suite(m"Flame Tests"):
           case (streaming, settled) =>
             // The streamed chunk shows while the run is pending; the reply then carries the whole
             // output itself, shown once.
-            streaming.head.lay(false)(pendingEntry) && texts(streaming).contains(t"hi") &&
-              !settled.head.lay(false)(pendingEntry) && texts(settled).cut(t"hi").size == 2
+            streaming.head.lay(false)(pendingEntry) && texts(streaming.to[List]).contains(t"hi") &&
+              !settled.head.lay(false)(pendingEntry) && texts(settled.to[List]).cut(t"hi").size == 2
 
       // What a line printed directly follows its code, inside the entry's frame: that adjacency
       // is what has the web draw the output as the lower part of the code's block. The result
       // is not the code's output, and follows the frame.
-      def shape(entries: List[Block]): Text =
+      def shape(entries: Sequence[Block]): Text =
         val kinds: List[Text] = entries.head.lay(Nil: List[Text]):
           case Block.Group(content) =>
             content.map:
@@ -2273,7 +2274,7 @@ object Tests extends Suite(m"Flame Tests"):
           interface.transcript()
 
       . assert: entries =>
-          val notices: List[Block] = entries.bind:
+          val notices: List[Block] = entries.to[List].bind:
             case Block.Group(content) =>
               content.filter { case Block.Notice(Tone.Muted, _, _) => true; case _ => false }
 
@@ -2569,7 +2570,7 @@ object Tests extends Suite(m"Flame Tests"):
           val id = engine.submissions.head.let(_.id).or(0)
           val blocks = Blocks.encode(List(typed))
           engine.answer(id, Repl.Reply.Ran(id, Unset, t"", Unset, Unset, t"", Nil, Nil, blocks))
-          linkOf(interface.transcript()).filter(_(1).present)
+          linkOf(interface.transcript().to[List]).filter(_(1).present)
 
       . assert(_ == List((t"Xml", t"http://localhost:8090/fuel/api/xylophone.Xml")))
 
@@ -2645,7 +2646,81 @@ object Tests extends Suite(m"Flame Tests"):
           interface.handle(Event.Submitted(interface.field.input, t"/clear"))
           (interface.transcript(), engine.submissions.size)
 
-      . assert(_ == (Nil, 1))
+      . assert(_ == (Sequence(), 1))
+
+      // An awaited entry is replaced where it stands, by position: the entries around it are the
+      // very ones there were, and it is found again if it is not where it was put.
+      test(m"a chunk of output changes its own entry and leaves the others as they were"):
+        isolated:
+          val (engine, interface) = fresh()
+          interface.handle(Event.Submitted(interface.field.input, t"first()"))
+          interface.handle(Event.Submitted(interface.field.input, t"second()"))
+          interface.handle(Event.Submitted(interface.field.input, t"third()"))
+          val before = interface.transcript()
+          engine.push(Repl.Reply.Output(2, t"middle\n", Repl.stdoutStream))
+          val after = interface.transcript()
+
+          def same(ordinal: Ordinal): Boolean =
+            before.at(ordinal).lay(false) { block => after.at(ordinal).lay(false)(_ eq block) }
+
+          ( after.size, same(Prim), same(Ter), same(Sec),
+            after.to[List].map { block => texts(List(block)).contains(t"middle") } )
+
+      . assert(_ == (3, true, true, false, List(false, true, false)))
+
+      test(m"entries awaited together are each settled in their own place, in any order"):
+        isolated:
+          val (engine, interface) = fresh()
+          interface.handle(Event.Submitted(interface.field.input, t"first()"))
+          interface.handle(Event.Submitted(interface.field.input, t"/nonsense"))
+          interface.handle(Event.Submitted(interface.field.input, t"second()"))
+          val ids = engine.submissions.map(_.id)
+          val first = ids.head.or(0)
+          val second = ids.last.or(0)
+          engine.push(Repl.Reply.Output(second, t"late\n", Repl.stdoutStream))
+          engine.answer(second, Repl.Reply.Failed(second, t"second settled"))
+          engine.push(Repl.Reply.Output(first, t"early\n", Repl.stdoutStream))
+          val during = interface.transcript().to[List].map(pendingEntry)
+          engine.answer(first, Repl.Reply.Failed(first, t"first settled"))
+          val entries = interface.transcript().to[List]
+
+          ( during, entries.map(pendingEntry),
+            entries.map { block => texts(List(block)).contains(t"first settled") },
+            entries.map { block => texts(List(block)).contains(t"second settled") } )
+
+      . assert:
+          _ ==
+            ( List(true, false, false), List(false, false, false), List(true, false, false),
+              List(false, false, true) )
+
+      test(m"an entry cleared while awaited does not come back, nor displace a later one"):
+        isolated:
+          val (engine, interface) = fresh()
+          interface.handle(Event.Submitted(interface.field.input, t"cleared()"))
+          interface.handle(Event.Submitted(interface.field.input, t"/clear"))
+          interface.handle(Event.Submitted(interface.field.input, t"kept()"))
+          val ids = engine.submissions.map(_.id)
+          val cleared = ids.head.or(0)
+          val kept = ids.last.or(0)
+          val before = interface.transcript()
+          engine.push(Repl.Reply.Output(cleared, t"unseen\n", Repl.stdoutStream))
+          val streamed = interface.transcript()
+          engine.answer(cleared, Repl.Reply.Failed(cleared, t"cleared settled"))
+          val settled = interface.transcript()
+          engine.push(Repl.Reply.Output(kept, t"seen\n", Repl.stdoutStream))
+          val shown = texts(interface.transcript().to[List])
+          engine.answer(kept, Repl.Reply.Failed(kept, t"kept settled"))
+          val entries = interface.transcript().to[List]
+
+          def untouched(entries: Sequence[Block]): Boolean =
+            entries.size == 1 &&
+              entries.head.lay(false) { block => before.head.lay(false)(_ eq block) }
+
+          ( untouched(streamed), untouched(settled), shown.contains(t"seen"),
+            shown.contains(t"unseen"), entries.size, entries.map(pendingEntry),
+            texts(entries).contains(t"kept settled"), texts(entries).contains(t"cleared") )
+
+      . assert(_ == (true, true, true, false, 1, List(false), true, false))
 
       test(m"/session asks the engine and notes the answer"):
         isolated:
@@ -2657,7 +2732,7 @@ object Tests extends Suite(m"Flame Tests"):
 
           val sessions = List(t"default", t"other")
           engine.answer(id, Repl.Reply.Session(id, t"other", sessions, Repl.SessionOutcome.Joined))
-          texts(interface.transcript())
+          texts(interface.transcript().to[List])
 
       . assert(_.contains(Repl.messages.switched(t"other")))
 
@@ -2672,13 +2747,13 @@ object Tests extends Suite(m"Flame Tests"):
           interface.handle(Event.Submitted(interface.field.input, t"1 + 1"))
           (interface.field.history(), persisted.reverse)
 
-      . assert(_ == (List(t"earlier", t"1 + 1"), List(t"1 + 1")))
+      . assert(_ == (Sequence(t"earlier", t"1 + 1"), List(t"1 + 1")))
 
       test(m"an unknown command is refused without troubling the engine"):
         isolated:
           val (engine, interface) = fresh()
           interface.handle(Event.Submitted(interface.field.input, t"/nonsense"))
-          (engine.submissions.size, texts(interface.transcript()))
+          (engine.submissions.size, texts(interface.transcript().to[List]))
 
       . assert:
           case (0, text) => text.contains(Repl.messages.unknownCommand(t"/nonsense"))
