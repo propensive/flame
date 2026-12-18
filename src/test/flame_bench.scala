@@ -584,7 +584,7 @@ def streamedOutput(args0: String*): Unit =
         out.println:
           s"$chunks chunks after $entries entries: ${millis(streamed)} ms (quarters: $parts); "+
             s"settled in ${millis(settled)} ms; the transcript holds "+
-            s"${interface.transcript().stdlib.length} entries"
+            s"${interface.transcript().size} entries"
 
     run(false)
     List.range(0, runs).each { _ => run(true) }

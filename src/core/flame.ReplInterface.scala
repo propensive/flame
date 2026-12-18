@@ -104,20 +104,20 @@ object ReplInterface:
 class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monitor, Probate):
   import ReplInterface.*
 
-  val transcript: pyrocosm.Live[List[Block]] = pyrocosm.Live(Nil)
-  val sessions:   pyrocosm.Live[List[Block]] = pyrocosm.Live(Nil)
+  val transcript: pyrocosm.Live[Sequence[Block]] = pyrocosm.Live(Sequence())
+  val sessions:   pyrocosm.Live[Sequence[Block]] = pyrocosm.Live(Sequence())
 
   // What stands above the prompt, outside its frame: the server's warm-up, while it lasts (see
   // `Repl#prime`). Not in the transcript, whose settled entries the terminal commits to the
   // scrollback.
-  val status: pyrocosm.Live[List[Block]] = pyrocosm.Live(Nil)
+  val status: pyrocosm.Live[Sequence[Block]] = pyrocosm.Live(Sequence())
 
   val field: Control.Field =
     Control.Field
       ( Input(t"repl"), Control.Field.Kind.Code(Language.Scala),
         decoration = pyrocosm.Live(Control.Field.Decoration(prompt = prompt(false))),
         notification = Control.Field.Notify.Keystrokes,
-        history = pyrocosm.Live(options.history) )
+        history = pyrocosm.Live(options.history.to[Sequence]) )
 
   val interface: Interface =
     val navigation: List[Panel] =
@@ -156,7 +156,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
         ( Panel.Id(t"prompt"),
           Panel.Role.Prompt,
           Unset,
-          pyrocosm.Live(Nil),
+          pyrocosm.Live(Sequence()),
           Panel.Priority.Essential,
           controls = List(field),
           hints = Hints(hints.terminal.Border.Rules) )
@@ -175,6 +175,13 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
   // at a time, so none is ever entered from inside another's block, or its own.
   private val pending: Registry.Shared[Int, Block] = Registry.Shared()
   private val codes:   Registry.Shared[Int, Block] = Registry.Shared()
+
+  // Where in the transcript each of those entries was put: an entry is appended, and replaced
+  // where it is each time it changes, so its place holds for as long as nothing is removed
+  // from the transcript before it. `/clear` is all that removes anything, and forgets every
+  // place as it does; `install` checks the place regardless, and looks for the entry if it is
+  // not there.
+  private val places: Registry.Shared[Int, Int] = Registry.Shared()
 
   // What each has printed so far, the newest chunk first: a line that prints is pushed a chunk
   // at a time, and a chunk put at the front is not one for which those before it are copied.
@@ -265,6 +272,12 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
 
   private def append(block: Block): Unit = transcript.append(block)
 
+  // `/clear`: nothing is left in the transcript, so no awaited entry has a place in it. Each is
+  // still awaited, and its reply still settles it, but it is no longer shown.
+  private def clear(): Unit =
+    transcript() = Sequence()
+    places(_.clear())
+
   private def note(text: Text): Unit = append(Block.Paragraph(List(muted(text))))
 
   private def notice(tone: Tone, text: Text): Unit =
@@ -314,10 +327,21 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
     Links.resolve(List(block), options.pages).head.or(block)
 
   // Puts `settled` in the transcript in place of the entry `id`, if it is still awaited.
+  // It is replaced where `submit` put it, the other entries being shared and not copied: a line
+  // which prints is shown again for every chunk, however long the transcript. Should the entry
+  // not be where it was put, it is looked for, and an entry `/clear` has removed is not found.
   private def install(id: Int, settled: Block): Unit =
     pending(_.probe(id, Unset)).let: current =>
       transcript.amend: entries =>
-        entries.map: (block: Block) => if block eq current then settled else block
+        def here(place: Ordinal): Boolean = entries.at(place).lay(false)(_ eq current)
+
+        val recorded: Optional[Ordinal] =
+          places(_.probe(id, Unset)).let(Ordinal.zerary(_)).let: place =>
+            if here(place) then place else Unset
+
+        val place: Optional[Ordinal] = recorded.or(entries.where(_ eq current))
+        place.let { place => places(_.put(id, place.n0)) }
+        place.lay(entries)(entries.define(_, settled))
 
       pending(_.put(id, settled))
 
@@ -334,6 +358,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
   private def settle(id: Int, blocks: List[Block]): Unit =
     replace(id, Block.Group(framed(shown(id), blocks)))
     pending(_.discard(id))
+    places(_.discard(id))
     outputs(_.discard(id))
     codes(_.discard(id))
     diagnosing.revise(_.filter(_ != id))
@@ -402,6 +427,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
       codes(_.put(id, line))
       val block = entry(id)
       pending(_.put(id, block))
+      places(_.put(id, transcript().size))
       append(block)
       Repl.Request.Submit(id, text)
 
@@ -450,12 +476,12 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
       if pending(_.holds(id)) then settle(id, content(reply))
 
     case Repl.Reply.Warming(_, done, total) =>
-      if done >= total then status.amend(_ => Nil)
+      if done >= total then status.amend(_ => Sequence())
       else
         val gauge: Block =
           Block.Gauge(pyrocosm.Status.Fraction(done.toDouble/total), Inline.text(t"warming up"))
 
-        status.amend(_ => List(gauge))
+        status.amend(_ => Sequence(gauge))
 
     case other =>
       val id = Repl.replyId(other)
@@ -481,7 +507,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
 
         Block.Item(List(Block.Paragraph(label)), action)
 
-      sessions() = if items.nil then Nil else List(Block.Listing(false, items))
+      sessions() = if items.nil then Sequence() else Sequence(Block.Listing(false, items))
 
   private def switchTo(name: Text): Unit =
     engine.request(Repl.Request.Session(_, name)): reply =>
@@ -675,11 +701,9 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
 
     Block.Group(List(echo, Block.Paragraph(List(muted(explanation)))))
 
-  // The field's history is Pyrocosm's, a list with the oldest first and no more than
-  // `options.historyLimit` in it: a line is added at its end by copying it, once for each line
-  // submitted, which is acknowledged here and nowhere else in this file.
+  // The field's history is Pyrocosm's, with the oldest first and no more than
+  // `options.historyLimit` in it.
   private def remember(text: Text): Unit =
-    import soundness.dysasymptotics.linearEdit
     field.history.amend: history => (history :+ text).keep(options.historyLimit, Rtl)
     options.persist(text)
 
@@ -701,7 +725,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
         if text.trim != t"" then
           if field.history().last != text then remember(text)
 
-          if text == t"/clear" then transcript() = Nil
+          if text == t"/clear" then clear()
           else if text == t"/disconnect" then options.leave()
           else if text == t"/quit" then
             if options.quitAllowed then
