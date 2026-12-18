@@ -2014,6 +2014,42 @@ object Tests extends Suite(m"Flame Tests"):
           submissions.head.lay(false)(_.code == t"1 + 1") && submissions.size == 1 &&
             entries.size == 1 && entries.head.lay(false)(pendingEntry)
 
+      test(m"Flame has words in thirteen languages, a region's as its language's, else English"):
+        def said(tongue: Optional[Text]): Text =
+          given Locale[Phrases.Spoken] = Phrases.locale(tongue)
+          Phrases.sessions()
+
+        ( Phrases.spoken.stdlib.size, said(t"de-AT"), said(t"ja"), said(t"ko"), said(t"nl"),
+          said(Unset) )
+
+      . assert(_ == (13, t"Sitzungen", t"セッション", t"세션", t"Sessions", t"Sessions"))
+
+      test(m"a reader is given the first of their languages Flame has words for"):
+        def said(languages: List[Text]): Text =
+          given Locale[Phrases.Spoken] = Phrases.locale(pyrocosm.Audience(languages))
+          Phrases.warmingUp()
+
+        (said(List(t"nl", t"pt-BR", t"fr")), said(List(t"nl")), said(Nil))
+
+      . assert(_ == (t"aquecendo", t"warming up", t"warming up"))
+
+      test(m"a page's own words are in its reader's language, and a terminal's in English"):
+        isolated:
+          def shown(options: ReplInterface.Options): (Text, Text) =
+            val (engine, interface) = fresh(options.copy(navigation = true, quitAllowed = false))
+            interface.handle(Event.Submitted(interface.field.input, t"/quit"))
+
+            val title: Text = interface.interface.panels.head.let(_.title).let(Inline.plain(_)).or(t"")
+
+            (title, texts(interface.transcript().to[List]))
+
+          val japanese: Locale[Phrases.Spoken] = Phrases.locale(t"ja")
+          (shown(ReplInterface.Options(locale = japanese)), shown(ReplInterface.Options()))
+
+      . assert: (japanese, english) =>
+          japanese(0) == t"セッション" && japanese(1).contains(t"サーバーを停止することはできません") &&
+            english(0) == t"Sessions" && english(1).contains(t"A page cannot stop the server")
+
       test(m"a session which cannot be joined fails with its bolt code"):
         isolated:
           val join = ReplInterface.Session.Join(t"work")

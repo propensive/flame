@@ -301,10 +301,13 @@ def serveHttp
       pyrocosm.WebFrontend(port, fallback = restApi(apiSessions, help)(_))
 
   async:
-    frontend.serve: () =>
+    // Each page is opened for its reader, in whose language Flame's own words are said.
+    frontend.attend: (audience: pyrocosm.Audience) =>
       val engine: LocalEngine = caps.unsafe.unsafeAssumePure(LocalEngine(sessions))
       val options =
-        ReplInterface.Options(navigation = true, quitAllowed = false, help = help, pages = pages)
+        ReplInterface.Options
+          ( navigation = true, quitAllowed = false, help = help, pages = pages,
+            locale = Phrases.locale(audience) )
 
       val interface: ReplInterface = caps.unsafe.unsafeAssumePure(ReplInterface(engine, options))
       interface.start()
