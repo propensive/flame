@@ -56,7 +56,8 @@ object ReplInterface:
   // remembering; and `leave` is called on `/quit` and `/disconnect`, when the frontend should
   // stop. `help` gives a line of documentation for each of some qualified names, and `pages`
   // the URL of the page documenting each, for a front-end in which a name can be a link: a
-  // reply's names which have a page link to it.
+  // reply's names which have a page link to it. `locale` is the language Flame's own words are
+  // said in: a page's reader's; English at a terminal.
   case class Options
     ( title:        Text                              = t"Flame",
       navigation:   Boolean                           = false,
@@ -69,7 +70,8 @@ object ReplInterface:
       persist:      Text => Unit                      = _ => (),
       leave:        () => Unit                        = () => (),
       help:         List[Text] -> Map[Text, Text]     = _ => Map(),
-      pages:        List[Text] -> Map[Text, Text]     = _ => Map() )
+      pages:        List[Text] -> Map[Text, Text]     = _ => Map(),
+      locale:       Locale[Phrases.Spoken]            = Phrases.english )
 
   // The delay before a completion is asked for after a keystroke, so typing is not a query
   // per character.
@@ -104,6 +106,8 @@ object ReplInterface:
 class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monitor, Probate):
   import ReplInterface.*
 
+  private given locale: Locale[Phrases.Spoken] = options.locale
+
   val transcript: pyrocosm.Live[Sequence[Block]] = pyrocosm.Live(Sequence())
   val sessions:   pyrocosm.Live[Sequence[Block]] = pyrocosm.Live(Sequence())
 
@@ -127,7 +131,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
           Panel
             ( Panel.Id(t"sessions"),
               Panel.Role.Navigation,
-              Inline.text(t"Sessions"),
+              Inline.text(Phrases.sessions()),
               sessions,
               Panel.Priority.Important )
 
@@ -253,7 +257,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
                 begin()
 
           case _ =>
-            notice(Tone.Failure, t"No response from the server")
+            notice(Tone.Failure, Phrases.noResponse())
 
   // The context, then the startup commands one after another, each awaited so its effect
   // (`/set experimental` before a feature) precedes the next.
@@ -312,8 +316,8 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
   // in one pass from the newest chunk back: it is made again for every chunk that arrives.
   private def awaiting(id: Int, code: Block): Block =
     val caption: List[Inline] =
-      if diagnosing().has(id) then List(Inline.Toned(Tone.Failure, Inline.text(t"diagnosing")))
-      else Inline.text(t"evaluating")
+      if !diagnosing().has(id) then Inline.text(Phrases.evaluating())
+      else List(Inline.Toned(Tone.Failure, Inline.text(Phrases.diagnosing())))
 
     val gauge: Block = Block.Gauge(pyrocosm.Status.Indeterminate(), caption)
     var content: List[Block] = List(Block.Rule(Block.Side.Below), gauge)
@@ -445,7 +449,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
             // that has settled is history, which the terminal has put beyond amending.
             if advising().has(id) then
               val seeking: Block =
-                Block.Gauge(pyrocosm.Status.Indeterminate(), Inline.text(t"seeking advice"))
+                Block.Gauge(pyrocosm.Status.Indeterminate(), Inline.text(Phrases.seekingAdvice()))
 
               replace(id, Block.Group(framed(shown(id), content(other) + List(seeking))))
             else
@@ -479,7 +483,8 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
       if done >= total then status.amend(_ => Sequence())
       else
         val gauge: Block =
-          Block.Gauge(pyrocosm.Status.Fraction(done.toDouble/total), Inline.text(t"warming up"))
+          Block.Gauge
+            ( pyrocosm.Status.Fraction(done.toDouble/total), Inline.text(Phrases.warmingUp()) )
 
         status.amend(_ => Sequence(gauge))
 
@@ -521,7 +526,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
             listSessions(names, current)
 
           case _ =>
-            notice(Tone.Failure, t"No response from the server")
+            notice(Tone.Failure, Phrases.noResponse())
 
   // ── The prompt ─────────────────────────────────────────────────────────────────────────
 
@@ -539,7 +544,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
     val incomplete =
       !command && !prose && (Repl.incomplete(text) || (multiline && !blankLastLine(text)))
 
-    val hint: Text = t"reads as natural language; a space before it makes it Scala"
+    val hint: Text = Phrases.proseHint()
     val detail: List[Block] = if prose then List(Block.Paragraph(List(muted(hint)))) else Nil
 
     if text == t"" then scopeRow = Nil
@@ -695,10 +700,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
   private def naturalLanguageEntry(text: Text): Block =
     val echo: Block = Block.paragraph(t"${t" "*promptWidth}$text")
 
-    val explanation: Text =
-      t"This reads as natural language, which flame cannot answer yet. " +
-        t"To evaluate it as Scala, insert a space before it."
-
+    val explanation: Text = Phrases.proseUnanswered()
     Block.Group(List(echo, Block.Paragraph(List(muted(explanation)))))
 
   // The field's history is Pyrocosm's, with the oldest first and no more than
@@ -732,7 +734,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
               engine.send(Repl.Request.Quit(_))
               options.leave()
             else
-              note(t"A page cannot stop the server; close the tab to leave the session")
+              note(Phrases.cannotStop())
           else if text == t"/session" || text.starts(t"/session ") then
             switchTo(text.chomp(t"/session").trim)
           else if text.starts(t"/") && !Repl.isCommand(text) then
