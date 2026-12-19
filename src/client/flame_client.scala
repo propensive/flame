@@ -497,14 +497,29 @@ private def basicRepl(settings: List[Text])(using Stdio, Monitor, Probate, Syste
 
 // The directory holding per-process REPL sockets, and this process's socket file.
 // UNIX domain sockets are a Unix-only feature, so the directory follows
-// `$XDG_RUNTIME_DIR` (then `$TMPDIR`, then `/tmp`) directly, as plain `Text`.
+// `$XDG_RUNTIME_DIR` (then `$TMPDIR`, then `/tmp`).
 private def envText(name: Text): Optional[Text] =
   import environments.javaBaseEnvironment
   safely(Environment(name))
 
+// `flame` is appended to the fallback as a name of a path, never as text: macOS's `$TMPDIR` ends
+// in a separator, and `…/T//flame` is not a path that decodes (an empty name where two separators
+// meet is refused), which every user of this directory would then fail on.
 private def socketDirectory: Text =
   import environments.javaBaseEnvironment
-  Flame.runtimeDirectory.let(_.encode).or(t"${envText(t"TMPDIR").or(t"/tmp")}/flame")
+
+  Flame.runtimeDirectory.let(_.encode).or:
+    safely(envText(t"TMPDIR").or(t"/tmp").as[Path on Linux] / Name[Linux](t"flame"))
+    . let(_.encode)
+    . or(t"/tmp/flame")
+
+// Where a background server's output goes (see `launchServer`): `server.log` in the state
+// directory, beside the daemon's own log, or `Unset` if there is no state directory to write in.
+private def serverLog: Optional[Text] =
+  import environments.javaBaseEnvironment
+
+  Flame.stateDirectory.let: directory =>
+    safely(directory / Name[Linux](t"server.log")).let(_.encode)
 
 private def socketFile: Text = t"$socketDirectory/${ProcessHandle.current.nn.pid}.sock"
 
@@ -652,7 +667,8 @@ private def unreachableSocket(path: Text)(using Stdio): Exit =
   Exit.Fail(3)
 
 private def failedToLaunch(using Stdio): Exit =
-  report(FlameBolts(FlameBolts.client, 4, 3))(t"Could not start a REPL server")
+  val hint: Text = serverLog.lay(t"") { log => t" (see $log)" }
+  report(FlameBolts(FlameBolts.client, 4, 3))(t"Could not start a REPL server$hint")
   Exit.Fail(3)
 
 // Reports a misuse of `--join`/`--create` (both at once, or a flag with no name) and fails, without
@@ -672,16 +688,18 @@ private def launchServer[result]()(using Stdio, System, Monitor)(body: Duplex =>
   safely(System.properties.ethereal.script[Text]()).lay(Unset): executable =>
     val before: List[Text] = socketPaths(socketDirectory)
 
-    // Detached, its streams discarded (`Processes.detach`): a forked child would inherit pipes
-    // that nobody drains, and a server writing to stdout would eventually block.
-    Processes.detach(List(executable, t"serve-socket"))
+    // Detached, its streams appended to the server log (`Processes.detach`), or discarded for
+    // want of one: a forked child would inherit pipes that nobody drains, and a server writing to
+    // stdout would eventually block. The log is what says why a server failed to start.
+    val started: Boolean = Processes.detach(List(executable, t"serve-socket"), log = serverLog)
 
     var result: Optional[result] = Unset
     var waited: Int              = 0
 
     // Poll for a new, connectable socket (the socket file appears once it binds), then
-    // run `body` over the first one that connects.
-    while result.absent && waited < 10000 do
+    // run `body` over the first one that connects. A server that could not even be spawned
+    // will never bind one, so there is nothing to wait for.
+    while started && result.absent && waited < 10000 do
       snooze(100*Milli(Second))
       waited += 100
 
