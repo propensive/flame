@@ -1696,6 +1696,12 @@ class Repl[version <: Scalac.Versions]
 
   val session: Long = ReplBridge.freshSession()
 
+  // The compiler is the one in Flame's own classloader, as it was before anthology could give it
+  // a classloader of its own (Soundness 0.84.0): a warm session has a front end, which probes
+  // type in (see `Warm#inspect`), only when its compiler is shared, and a line's macros are found
+  // as they always were.
+  private given loading: Scalac.Loading = Scalac.Loading.Shared
+
   // Serializes `interpret` across connections: the shared `Scalac` compiler is
   // not reentrant and the REPL's state is mutable.
   private val mutex: Mutex = Mutex()
