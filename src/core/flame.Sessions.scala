@@ -95,6 +95,10 @@ object Sessions:
 // `Reply.Warming`; and a line that fails for want of a given is rejected at once, the advice on it
 // following as a `Reply.Advised` (see `Repl#react`) instead of holding the rejection up.
 // `switches` are the developer switches every session it opens is given (`Repl.Switches`).
+//
+// `render` and `switches` are what a session is made with unless the connection which starts it
+// says otherwise (`connection`): where front-ends of several kinds share one `Sessions`, as a
+// daemon's terminals and pages do, a session is its maker's, which is who it prints for.
 class Sessions[version <: Scalac.Versions]
   ( render:   Repl.Rendering = Repl.Rendering.plain,
     frontend: Boolean        = false,
@@ -130,8 +134,15 @@ class Sessions[version <: Scalac.Versions]
 
   // Registers a fresh session under a random animal name not already in use (falling back to a
   // numbered suffix in the astronomically-unlikely event every animal is taken), and returns the
-  // name.
-  def create(): Text =
+  // name. It is made as `rendering` and `developer` say, which are this registry's own unless
+  // its maker's are given. A `lasting` one is nobody's own, and is not closed when the last
+  // connection to have joined it has gone: what the REST API starts, which holds no connection.
+  def create
+    ( rendering: Repl.Rendering = render,
+      developer: Repl.Switches  = switches,
+      lasting:   Boolean        = false )
+  :   Text =
+
     lock:
       val taken: Set[Text] = registry(_.keys)
       val free: List[Text] = Sessions.animals.filter: animal => !taken.has(animal)
@@ -143,9 +154,9 @@ class Sessions[version <: Scalac.Versions]
           while taken.has(t"$base$n") do n += 1
           t"$base$n"
 
-      val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, render, switches)
+      val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, rendering, developer)
       registry(_.put(name, repl))
-      anonymous(_.put(name, true))
+      if !lasting then anonymous(_.put(name, true))
       name
 
   // Notes that one more connection is on the session `name`.
@@ -168,12 +179,16 @@ class Sessions[version <: Scalac.Versions]
     abandoned.let(_.dispose())
 
   // Registers a fresh session under the given `name` — the one a client asked for with `--session`
-  // or `/session` — unless one of that name already exists. `true` when it was created.
-  def open(name: Text): Boolean =
+  // or `/session` — unless one of that name already exists. `true` when it was created, which
+  // it is as `create` makes one.
+  def open
+    ( name: Text, rendering: Repl.Rendering = render, developer: Repl.Switches = switches )
+  :   Boolean =
+
     lock:
       if registry(_.holds(name)) then false
       else
-        val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, render, switches)
+        val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, rendering, developer)
         registry(_.put(name, repl))
         true
 
@@ -249,8 +264,14 @@ class Sessions[version <: Scalac.Versions]
   // One client's connection: its current session (created lazily, so a probe leaves none
   // behind), its context, and `respond`, which answers a request or, for an asynchronous
   // submission, pushes `Pending`, the streamed output and the final reply through `send` and
-  // answers nothing. Both the socket loop and the web front-end drive one of these.
-  class Connection(send: Repl.Reply => Unit)(using Monitor, System, Probate):
+  // answers nothing. Both the socket loop and the web front-end drive one of these. A session
+  // it starts is made as `rendering` and `developer` say.
+  class Connection
+    ( send:      Repl.Reply => Unit,
+      rendering: Repl.Rendering = render,
+      developer: Repl.Switches  = switches )
+    ( using Monitor, System, Probate ):
+
     @volatile private var current: Optional[Text] = Unset
 
     // `send`, vouched pure: it is the socket's or the page's, and outlives every task that
@@ -279,7 +300,7 @@ class Sessions[version <: Scalac.Versions]
     def currentName: Text = current.or:
       val started: Optional[Text] = switching:
         if closed || current.present then Unset else
-          val name = create()
+          val name = create(rendering, developer)
           visit(name)
           name
 
@@ -369,7 +390,9 @@ class Sessions[version <: Scalac.Versions]
 
       case Repl.Request.Session(id, name) =>
         val wasAbsent: Boolean = current.absent
-        val created: Boolean = if name == t"" then wasAbsent else open(name)
+        val created: Boolean =
+          if name == t"" then wasAbsent else open(name, rendering, developer)
+
         if name != t"" then switch(name)
         if created && name != t"" then prime(name)
         val outcome = if created then Repl.SessionOutcome.Created else Repl.SessionOutcome.Joined
@@ -386,7 +409,7 @@ class Sessions[version <: Scalac.Versions]
           Repl.Reply.Session(id, current.or(t""), names, Repl.SessionOutcome.Missing)
 
       case Repl.Request.Create(id, name) =>
-        if open(name) then
+        if open(name, rendering, developer) then
           switch(name)
           prime(name)
           applyContext()
@@ -407,8 +430,14 @@ class Sessions[version <: Scalac.Versions]
 
   // A connection holds its `send` and the monitor, both of which outlive it (they are the
   // socket's or the page's); vouched pure so it can be kept and called from anywhere.
-  def connection(send: Repl.Reply => Unit)(using Monitor, System, Probate): Connection =
-    caps.unsafe.unsafeAssumePure(new Connection(send))
+  def connection
+    ( send:      Repl.Reply => Unit,
+      rendering: Repl.Rendering = render,
+      developer: Repl.Switches  = switches )
+    ( using Monitor, System, Probate )
+  :   Connection =
+
+    caps.unsafe.unsafeAssumePure(new Connection(send, rendering, developer))
 
   private def converse(duplex: Duplex)(using Monitor, System, Probate)
   :   Unit logs Compiler.Event =

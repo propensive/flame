@@ -67,7 +67,8 @@ serve
 - **`web`** — the web front-end's parts (`flame.WebRepl`) and the REST API, driving the same `core`
   engine; `client` serves them, as `flame serve`.
 - **`client`** — the interactive front-end library: `flame.Client.run` and its command dispatch.
-  `flame listen <port>` runs a REPL server; bare `flame` (over a per-process UNIX socket) connects.
+  `flame listen <port>` runs a REPL server; bare `flame` is a terminal REPL in the daemon's
+  sessions, which the web front-end's pages and its REST API are in too.
 - **`launcher`** — the invocation point, alone in its own module: just
   `@main def repl = externalize(Client.run())`. It depends on `client`/`core`/`web` as **published
   coordinates** (resolved from `~/.ivy2/local`), so Burdock's `externalize` records their jar

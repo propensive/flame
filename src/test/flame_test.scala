@@ -2962,6 +2962,54 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert(_ == (false, false, true))
 
+      // One set of sessions is every front-end's (`FlameSessions`): what a line defines through
+      // one connection is there for another which joins the session.
+      test(m"what one connection defines in a session, another which joins it can use"):
+        isolated:
+          val sessions = Opened(Sessions())
+          val first = sessions.connection(_ => ())
+          val second = sessions.connection(_ => ())
+          first.respond(Repl.Request.Create(1, t"shared"))
+          first.respond(Repl.Request.Submit(2, t"val kept = 41"))
+          second.respond(Repl.Request.Join(3, t"shared"))
+          second.respond(Repl.Request.Submit(4, t"kept + 1"))
+
+      . assert:
+          case reply: Repl.Reply.Ran => valueOf(reply).let(_ == t"42").or(false)
+          case _                     => false
+
+      // A session the REST API starts is nobody's connection's, so the end of a connection
+      // which joined it is not the end of it.
+      test(m"a lasting session outlives a connection which joined it"):
+        isolated:
+          val sessions = Opened(Sessions())
+          val name: Text = sessions.create(lasting = true)
+          val connection = sessions.connection(_ => ())
+          connection.respond(Repl.Request.Join(1, name))
+          connection.close()
+          sessions.names == List(name)
+
+      . assert(_ == true)
+
+      test(m"the daemon's sessions are one set, which stopping the service closes"):
+        isolated:
+          val name: Text = FlameSessions.sessions.create(lasting = true)
+          FlameSessions.sessions.session(name).let(_.react(1, t"1 + 1"))
+
+          val compiler: Optional[pyrocosm.CompilerSession] =
+            FlameSessions.sessions.session(name).let(_.compiler)
+
+          val before: (List[Text], Optional[Boolean]) = (FlameSessions.names, compiler.let(_.alive))
+          FlameSessions.stop()
+          (before == (List(name), true), FlameSessions.names, compiler.let(_.alive))
+
+      . assert(_ == (true, Nil, false))
+
+      test(m"the daemon's sessions are a service it always runs, on no port"):
+        (FlameSessions.keyword, FlameSessions.always, FlameSessions.port, FlameSessions.bound)
+
+      . assert(_ == (t"sessions", true, 0, Unset))
+
       test(m"a session started under a chosen name outlives the connection that started it"):
         isolated:
           val sessions = Opened(Sessions())

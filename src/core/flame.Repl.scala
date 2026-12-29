@@ -1577,13 +1577,13 @@ object Repl:
   // compile, as it used to be; and `unprimed` (`FLAME_NOPRIME`, or `FLAME_COLD`) leaves a session
   // unprimed.
   //
-  // They are read from the environment of the INVOCATION which starts a server (`Switches.of`),
-  // and are that server's sessions' from then on: the daemon's own environment is that of whoever
+  // They are read from the environment of the INVOCATION which starts a session (`Switches.of`),
+  // and are that session's from then on: the daemon's own environment is that of whoever
   // happened to start it, and says nothing of what this command was asked. A REPL nobody gave
   // any (a benchmark's, one embedded in a program, the web front-end's) takes the process's own,
   // which for the first two is the invocation's.
   object Switches:
-    // The variables, for a client to hand on to the server it starts.
+    // The variables which are read.
     val variables: List[Text] =
       List(t"FLAME_COLD", t"FLAME_COLD_PROBES", t"FLAME_EAGER_ADVICE", t"FLAME_NOPRIME")
 

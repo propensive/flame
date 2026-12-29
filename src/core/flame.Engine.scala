@@ -35,8 +35,9 @@ package flame
 // The REPL as an interface sees it: a channel of requests and replies. A reply is correlated
 // by the id the engine mints for the request; replies the engine pushes of its own accord (a
 // pending submission's streamed output, its final reply) reach the sink by that id too.
-// The terminal client's engine is the socket to the server process; the web's is the
-// in-process `Sessions.Connection`.
+// A front-end in the process which holds the sessions, a terminal's or a page's, has the
+// in-process `Sessions.Connection` for its engine; a terminal client of a server on another
+// host has the socket to it.
 trait Engine:
   def request(request: Int => Repl.Request)(reply: Repl.Reply => Unit): Unit
   def send(request: Int => Repl.Request): Unit
