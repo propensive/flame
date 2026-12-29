@@ -32,71 +32,51 @@
                                                                                                   */
 package flame
 
+import pyrocosm.Tongue
 import soundness.*
 
 // Flame's own words, in each language its interface is written in: what it says around a
 // session's code and results, as distinct from the code, the compiler's messages and the
 // engine's own (an import's confirmation, a command's help), which are rendered once for a
-// session any reader may join, and are not translated. Each is read under the reader's `Locale`, as
+// session any reader may join, and are not translated. Each is a `Tongue.Phrase`, in the languages
+// Pyrocosm's own interface is written in, and is read under the reader's `Locale`, as
 // `Phrases.sessions()`. A terminal is read in English; a page, in its reader's language.
 //
 // No `Locale` is in scope here, and none should be: `|` on a `Polyglot` picks one language at
 // once where it finds one.
 object Phrases:
-  import pyrocosm.Tongue.{en, fr, de, es, it, pt, pl, ru, zh, ja, tr, id, ko}
-
-  // The languages Flame's interface is written in: those Pyrocosm's is, which are the languages
-  // Soundness's documentation is translated into.
-  type Spoken = en & fr & de & es & it & pt & pl & ru & zh & ja & tr & id & ko
-  type Phrase = Polyglot[Text, Spoken]
-
-  private val tongues: List[cosmopolite.Language { type Code >: Spoken }] =
-    List(en, fr, de, es, it, pt, pl, ru, zh, ja, tr, id, ko)
-
-  val spoken: List[Text] = tongues.map(_.code)
-
-  val english: Locale[Spoken] = Locale(en)
-
-  // The locale Flame's words are read in, for a language a reader would have: its own, where
-  // Flame has words for it, as `fr` for `fr-CA`; English otherwise.
-  def locale(tongue: Optional[Text]): Locale[Spoken] =
-    val code: Text = tongue.let(_.cut(t"-").head).let(_.lower).or(t"en")
-    Locale(tongues.seek(_.code == code).or(en))
-
-  // The locale for a reader who would have these languages, the most wanted first.
-  def locale(audience: pyrocosm.Audience): Locale[Spoken] =
-    locale(pyrocosm.Tongue.choose(audience.languages, spoken))
+  import Tongue.{en, fr, de, es, it, pt, pl, ru, zh, ja, tr, id, ko}
 
   // The panel of sessions beside the transcript.
-  val sessions: Phrase =
+  val sessions: Tongue.Phrase =
     en(t"Sessions") | fr(t"Sessions") | de(t"Sitzungen") | es(t"Sesiones") | it(t"Sessioni") |
       pt(t"Sessões") | pl(t"Sesje") | ru(t"Сеансы") | zh(t"会话") | ja(t"セッション") | tr(t"Oturumlar") |
       id(t"Sesi") | ko(t"세션")
 
   // What a line is doing while its result is awaited, and what the server is.
-  val evaluating: Phrase =
+  val evaluating: Tongue.Phrase =
     en(t"evaluating") | fr(t"évaluation") | de(t"werte aus") | es(t"evaluando") |
       it(t"valutazione") | pt(t"avaliando") | pl(t"obliczanie") | ru(t"вычисление") | zh(t"正在求值") |
       ja(t"評価中") | tr(t"değerlendiriliyor") | id(t"mengevaluasi") | ko(t"평가 중")
 
-  val diagnosing: Phrase =
+  val diagnosing: Tongue.Phrase =
     en(t"diagnosing") | fr(t"diagnostic") | de(t"diagnostiziere") | es(t"diagnosticando") |
       it(t"diagnosi") | pt(t"diagnosticando") | pl(t"diagnozowanie") | ru(t"диагностика") |
       zh(t"正在诊断") | ja(t"診断中") | tr(t"tanılanıyor") | id(t"mendiagnosis") | ko(t"진단 중")
 
-  val seekingAdvice: Phrase =
+  val seekingAdvice: Tongue.Phrase =
     en(t"seeking advice") | fr(t"recherche de conseils") | de(t"hole Rat ein") |
       es(t"buscando consejo") | it(t"richiesta di consigli") | pt(t"buscando conselhos") |
       pl(t"szukanie porady") | ru(t"поиск совета") | zh(t"正在寻求建议") | ja(t"助言を取得中") |
       tr(t"öneri aranıyor") | id(t"mencari saran") | ko(t"조언을 구하는 중")
 
-  val warmingUp: Phrase =
+  val warmingUp: Tongue.Phrase =
     en(t"warming up") | fr(t"préchauffage") | de(t"wärme auf") | es(t"calentando") |
       it(t"riscaldamento") | pt(t"aquecendo") | pl(t"rozgrzewanie") | ru(t"прогрев") | zh(t"正在预热") |
       ja(t"ウォームアップ中") | tr(t"ısınıyor") | id(t"pemanasan") | ko(t"준비 중")
 
   // The server did not answer in time.
-  val noResponse: Phrase =
+  val noResponse: Tongue.Phrase =
     en(t"No response from the server") | fr(t"Pas de réponse du serveur") |
       de(t"Keine Antwort vom Server") | es(t"Sin respuesta del servidor") |
       it(t"Nessuna risposta dal server") | pt(t"Sem resposta do servidor") |
@@ -105,7 +85,7 @@ object Phrases:
       ko(t"서버에서 응답이 없습니다")
 
   // Beneath a line which reads as natural language while it is typed, and once it is entered.
-  val proseHint: Phrase =
+  val proseHint: Tongue.Phrase =
     en(t"reads as natural language; a space before it makes it Scala") |
       fr(t"se lit comme du langage naturel ; une espace devant en fait du Scala") |
       de(t"liest sich wie natürliche Sprache; ein Leerzeichen davor macht es zu Scala") |
@@ -119,7 +99,7 @@ object Phrases:
       id(t"terbaca sebagai bahasa alami; spasi di depannya menjadikannya Scala") |
       ko(t"자연어로 읽힙니다. 앞에 공백을 넣으면 Scala가 됩니다")
 
-  val proseUnanswered: Phrase =
+  val proseUnanswered: Tongue.Phrase =
     en
       ( t"This reads as natural language, which flame cannot answer yet. To evaluate it as " +
         t"Scala, insert a space before it." ) |
@@ -155,7 +135,7 @@ object Phrases:
       ko(t"자연어로 읽히는데, flame은 아직 이에 답할 수 없습니다. Scala로 평가하려면 앞에 공백을 넣으세요.")
 
   // `/quit` on a page, which may not stop the server.
-  val cannotStop: Phrase =
+  val cannotStop: Tongue.Phrase =
     en(t"A page cannot stop the server; close the tab to leave the session") |
       fr(t"Une page ne peut pas arrêter le serveur ; fermez l'onglet pour quitter la session") |
       de

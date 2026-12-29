@@ -307,7 +307,7 @@ def serveHttp
       val options =
         ReplInterface.Options
           ( navigation = true, quitAllowed = false, help = help, pages = pages,
-            locale = Phrases.locale(audience) )
+            locale = audience.locale() )
 
       val interface: ReplInterface = caps.unsafe.unsafeAssumePure(ReplInterface(engine, options))
       interface.start()

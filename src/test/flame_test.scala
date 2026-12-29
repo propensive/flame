@@ -2016,17 +2016,19 @@ object Tests extends Suite(m"Flame Tests"):
 
       test(m"Flame has words in thirteen languages, a region's as its language's, else English"):
         def said(tongue: Optional[Text]): Text =
-          given Locale[Phrases.Spoken] = Phrases.locale(tongue)
+          given Locale[pyrocosm.Tongue.Chrome] =
+            pyrocosm.Tongue.locale(tongue.lay(Nil: List[Text])(List(_)))
+
           Phrases.sessions()
 
-        ( Phrases.spoken.stdlib.size, said(t"de-AT"), said(t"ja"), said(t"ko"), said(t"nl"),
+        ( pyrocosm.Tongue.chrome.stdlib.size, said(t"de-AT"), said(t"ja"), said(t"ko"), said(t"nl"),
           said(Unset) )
 
       . assert(_ == (13, t"Sitzungen", t"セッション", t"세션", t"Sessions", t"Sessions"))
 
       test(m"a reader is given the first of their languages Flame has words for"):
         def said(languages: List[Text]): Text =
-          given Locale[Phrases.Spoken] = Phrases.locale(pyrocosm.Audience(languages))
+          given Locale[pyrocosm.Tongue.Chrome] = pyrocosm.Audience(languages).locale()
           Phrases.warmingUp()
 
         (said(List(t"nl", t"pt-BR", t"fr")), said(List(t"nl")), said(Nil))
@@ -2043,7 +2045,7 @@ object Tests extends Suite(m"Flame Tests"):
 
             (title, texts(interface.transcript().to[List]))
 
-          val japanese: Locale[Phrases.Spoken] = Phrases.locale(t"ja")
+          val japanese: Locale[pyrocosm.Tongue.Chrome] = pyrocosm.Tongue.locale(List(t"ja"))
           (shown(ReplInterface.Options(locale = japanese)), shown(ReplInterface.Options()))
 
       . assert: (japanese, english) =>
@@ -2771,6 +2773,28 @@ object Tests extends Suite(m"Flame Tests"):
           texts(interface.transcript().to[List])
 
       . assert(_.contains(Repl.messages.switched(t"other")))
+
+      test(m"the session a page is in is the chosen row of its list, and a press of another asks"):
+        isolated:
+          val (engine, interface) = fresh(ReplInterface.Options(navigation = true))
+          interface.handle(Event.Submitted(interface.field.input, t"/session other"))
+
+          val id =
+            engine.requests.sweep { case Repl.Request.Session(id, t"other") => id }.head.or(0)
+
+          val sessions = List(t"default", t"other")
+          engine.answer(id, Repl.Reply.Session(id, t"other", sessions, Repl.SessionOutcome.Joined))
+
+          val items: List[Block.Item] = interface.sessions().to[List].bind:
+            case Block.Listing(_, items) => items
+            case _                       => Nil
+
+          items.head.let(_.action).let: action => interface.handle(Event.Pressed(action))
+          val asked = engine.requests.sweep { case Repl.Request.Session(_, t"default") => true }
+
+          (items.map(_.selected), items.map { item => texts(item.content) }, asked.size)
+
+      . assert(_ == (List(false, true), List(t"default", t"other"), 1))
 
       test(m"submissions join the history and are persisted"):
         isolated:

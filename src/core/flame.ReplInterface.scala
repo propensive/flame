@@ -32,8 +32,8 @@
                                                                                                   */
 package flame
 
-import pyrocosm.{Action, Block, Control, Event, Hints, Inline, Input, Interface, Language}
-import pyrocosm.{Panel, Token, Tone, hints}
+import pyrocosm.{Actions, Block, Control, Event, Hints, Inline, Input, Interface, Language}
+import pyrocosm.{Panel, Token, Tone, Tongue, hints}
 import soundness.*
 import soundness.dysasymptotics.linearSize
 import soundness.sortingAlgorithms.timsort
@@ -71,7 +71,7 @@ object ReplInterface:
       leave:        () => Unit                        = () => (),
       help:         List[Text] -> Map[Text, Text]     = _ => Map(),
       pages:        List[Text] -> Map[Text, Text]     = _ => Map(),
-      locale:       Locale[Phrases.Spoken]            = Phrases.english )
+      locale:       Locale[Tongue.Chrome]             = Tongue.english )
 
   // The delay before a completion is asked for after a keystroke, so typing is not a query
   // per character.
@@ -106,7 +106,7 @@ object ReplInterface:
 class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monitor, Probate):
   import ReplInterface.*
 
-  private given locale: Locale[Phrases.Spoken] = options.locale
+  private given locale: Locale[Tongue.Chrome] = options.locale
 
   val transcript: pyrocosm.Live[Sequence[Block]] = pyrocosm.Live(Sequence())
   val sessions:   pyrocosm.Live[Sequence[Block]] = pyrocosm.Live(Sequence())
@@ -199,8 +199,8 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
   // each keeps its gauge, captioned to say so, until the rejection settles it.
   private val diagnosing: Atomic.Ref[List[Int]] = Atomic.Ref(Nil)
 
-  // The sessions offered for selection, by their action.
-  private val choices: Registry.Shared[Text, Action] = Registry.Shared()
+  // The sessions offered for selection: the action of each, by its name.
+  private val choices: Actions.Keyed[Text] = Actions.Keyed: (name: Text) => name
 
   // Serializes every mutation of the interface — a keystroke, a reply arriving on the engine's
   // strand, a startup command's continuation — so the transcript and the field are updated by one
@@ -497,20 +497,10 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
   private def listSessions(names: List[Text], current: Text): Unit =
     if options.navigation then
       val items: List[Block.Item] = names.map: (name: Text) =>
-        // The action for a session is minted once and kept, so a redrawn listing offers the same
-        // action object the event will name.
-        val action: Action = choices(_.establish(name)(Action(name)))
-
-        val label: List[Inline] =
-          if name == current then
-            val arrow: Inline =
-              Inline.Toned(Tone.Accent, List(Inline.Symbol(pyrocosm.Glyph.ArrowRight)))
-
-            List(arrow, Inline.Textual(t" "), Inline.Emphasis(Inline.text(name)))
-          else
-            Inline.text(name)
-
-        Block.Item(List(Block.Paragraph(label)), action)
+        // The action for a session is made once and kept (`choices`), so a redrawn listing
+        // offers the same action object the event will name; the current session is the
+        // chosen one, which each front-end marks in its own way.
+        Block.Item(List(Block.paragraph(name)), choices(name), selected = name == current)
 
       sessions() = if items.nil then Sequence() else Sequence(Block.Listing(false, items))
 
@@ -745,7 +735,7 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
             submit(text)
 
       case Event.Pressed(action) =>
-        choices(_.snapshot()).to[List].seek(_(1) == action).let: (name, _) => switchTo(name)
+        choices.key(action).let: (name: Text) => switchTo(name)
 
       case Event.Closed => engine.close()
       case _            => ()
