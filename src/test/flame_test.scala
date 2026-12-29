@@ -93,6 +93,28 @@ class Wire(duplex: Duplex) extends caps.ExclusiveCapability:
 // already on its way, which `ScopeInspector#inspect` reports as an empty scope. The deque is
 // inherited by the threads a block spawns, so a `Repl` opened off-thread still belongs to the block
 // that opened it.
+// A value as the text a reader sees: its exhibit, as phrasing or as flow, through the plain
+// rendering of Pyrocosm's terminal renderer, which is how the REST API says it.
+private def plainly(form: Inline | Block): Text =
+  import pyrocosm.standardRendering.given
+  val renderer: pyrocosm.TerminalRenderer = pyrocosm.TerminalRenderer(ribbons = false)
+
+  form match
+    case inline: Inline => renderer.phrase(List(inline)).plain
+    case block: Block   => renderer.plain(List(block), 80)
+
+// The value of an outcome, which carries it as its exhibit, encoded for the bridge.
+private def shown(value: Optional[Text]): Optional[Text] =
+  value.let: (exhibit: Text) => plainly(ExhibitRender.decode(exhibit))
+
+// The value of a reply, from its blocks, and what it says is wrong, as plain text.
+private def valueOf(reply: Repl.Reply): Optional[Text] = Blocks.parts(reply).value.let(plainly(_))
+
+private def problemsOf(reply: Repl.Reply): Text =
+  import pyrocosm.standardRendering.given
+  val problems: List[Block] = Blocks.parts(reply).problems
+  if problems.nil then t"" else pyrocosm.TerminalRenderer(ribbons = false).plain(problems, 80)
+
 object Opened:
   private type Closeable = Repl[?] | Sessions[?]
 
@@ -300,10 +322,10 @@ object Tests extends Suite(m"Flame Tests"):
       // `Repl#interrupt`, which it calls) asks to stop. `submitted` runs the line on a thread and
       // interrupts it once it is running; its answer is the text of the reply.
       def replyText(reply: Repl.Reply): Text = reply match
-        case Repl.Reply.Threw(_, _, diagnostics, _, _, blocks) => t"threw: $diagnostics$blocks"
-        case Repl.Reply.Ran(_, _, output, _, _, _, _, _, _)    => t"ran: $output"
-        case Repl.Reply.Rejected(_, diagnostics, _, _)         => t"rejected: $diagnostics"
-        case _                                                 => t"other"
+        case Repl.Reply.Threw(_, _, _, _, _, _)             => t"threw: ${problemsOf(reply)}"
+        case Repl.Reply.Ran(_, _, output, _, _, _, _, _, _) => t"ran: $output"
+        case Repl.Reply.Rejected(_, _, _, _)                => t"rejected: ${problemsOf(reply)}"
+        case _                                              => t"other"
 
       def interrupted(react: () => Repl.Reply, interrupt: () => Int): Text =
         val reply: java.util.concurrent.atomic.AtomicReference[Text] =
@@ -492,8 +514,8 @@ object Tests extends Suite(m"Flame Tests"):
       . assert(_.ends(t": Xml { type Topic = \"foo\" }"))
 
       def diagnostics(reply: Repl.Reply): Text = reply match
-        case r: Repl.Reply.Rejected => SemanticRender.stripAnsi(r.diagnostics)
-        case _                      => t""
+        case rejected: Repl.Reply.Rejected => problemsOf(rejected)
+        case _                             => t""
 
       test(m"a type-error diagnostic renders types via stenography, abbreviated to `Int`"):
         isolated:
@@ -562,9 +584,9 @@ object Tests extends Suite(m"Flame Tests"):
           case
             ( plain,
               Repl.Reply.Diagnosing(1) :: Repl.Reply.Advising(1) ::
-                Repl.Reply.Advised(1, advice, _, _) :: Nil ) =>
+                (advised @ Repl.Reply.Advised(1, _, _, _)) :: Nil ) =>
             plain.contains(t"No given instance of type") && !plain.contains(t"resolving") &&
-              SemanticRender.stripAnsi(advice).contains(t"resolving")
+              problemsOf(advised).contains(t"resolving")
 
           case _ =>
             false
@@ -650,7 +672,8 @@ object Tests extends Suite(m"Flame Tests"):
             repl.interpret(t"List(t\"a\", t\"b\").map(_.upper).join")
 
         . assert:
-            case Repl.Outcome.Ran(_, value, _, _, _) => value.let(_.contains(t"AB")).or(false)
+            case Repl.Outcome.Ran(_, value, _, _, _) =>
+              shown(value).let(_.contains(t"AB")).or(false)
             case _                                   => false
 
       // Through the umbrella, `List` is Soundness's own (since 0.74.0), which renders as `[…]`.
@@ -662,8 +685,9 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"List(1, 2).flatMap { n => List(n, n) }")
 
       . assert:
+          // A list is exhibited as a listing, an item to a line.
           case Repl.Outcome.Ran(_, value, _, _, _) =>
-            value.let(_.contains(t"[1, 1, 2, 2]")).or(false)
+            shown(value).let(_.lines.map(_.trim) == List(t"• 1", t"• 1", t"• 2", t"• 2")).or(false)
 
           case _ =>
             false
@@ -822,13 +846,14 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert(_ == (t"fooδ₁()", t"line₃#α₁"))
 
-      test(m"a bytecode listing in the text rendering names no wrapper object"):
+      test(m"a bytecode listing, as plain text, names no wrapper object"):
         isolated:
           Opened(Repl()).interpret(t"/bytecode def fib(n: Int): Int = if n < 2 then n else fib(n - 1)")
 
       . assert:
-          case Repl.Outcome.Ran(_, _, output, _, _) =>
-            output.contains(t"fib()") && !output.contains(t"rs$$line$$")
+          case Repl.Outcome.Ran(_, value, _, _, _) =>
+            val listing: Text = shown(value).or(t"")
+            listing.contains(t"fib()") && !listing.contains(t"rs$$line$$")
 
           case _ => false
 
@@ -870,8 +895,8 @@ object Tests extends Suite(m"Flame Tests"):
           reply
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, _, _, _, _, _, _) => value.or(t"").contains(t"2")
-          case _                                             => false
+          case reply: Repl.Reply.Ran => valueOf(reply).or(t"").contains(t"2")
+          case _                     => false
 
       test(m"/classload reports a nonexistent path"):
         isolated:
@@ -908,7 +933,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"List(1, 2, 3).map(_ + 1)")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.or(t"").contains(t"2, 3, 4")
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).or(t"").contains(t"2, 3, 4")
           case _                                   => false
 
       test(m"a class a /classload'ed jar duplicates still comes from the base classpath"):
@@ -918,7 +943,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"classOf[Function1[?, ?]].getClassLoader.toString")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => !value.or(t"").contains(t"ReplLoader")
+          case Repl.Outcome.Ran(_, value, _, _, _) => !shown(value).or(t"").contains(t"ReplLoader")
           case _                                   => false
 
       test(m"a redefined object still shadows its predecessor after a /classload"):
@@ -931,7 +956,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"Foo.x")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.or(t"").contains(t"2")
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).or(t"").contains(t"2")
           case _                                   => false
 
       // A line imports only the earlier lines it could need (see `Repl#historyImports`): those
@@ -947,7 +972,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"List(Box(2), Box(1)).sorted.head.n")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.or(t"").contains(t"1")
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).or(t"").contains(t"1")
           case _                                   => false
 
       test(m"a line uses a type alias of an earlier line"):
@@ -959,7 +984,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"count + 1")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.or(t"").contains(t"42")
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).or(t"").contains(t"42")
           case _                                   => false
 
       test(m"a line uses an inline method of an earlier line"):
@@ -970,7 +995,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"twice(21)")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.or(t"").contains(t"42")
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).or(t"").contains(t"42")
           case _                                   => false
 
       test(m"a line uses a name of an earlier line that reflection does not report"):
@@ -981,7 +1006,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"a$$b + 1")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.or(t"").contains(t"42")
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).or(t"").contains(t"42")
           case _                                   => false
 
       test(m"a line sees the latest of a name's definitions among lines it does not mention"):
@@ -994,7 +1019,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"x + y")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.or(t"").contains(t"42")
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).or(t"").contains(t"42")
           case _                                   => false
 
       test(m"a request's id is the one its reply must echo"):
@@ -1027,7 +1052,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"summon[Int]")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value == t"42"
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value) == t"42"
           case _                                   => false
 
       test(m"a persisted given resolves a later `using` parameter"):
@@ -1038,7 +1063,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"double")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value == t"14"
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value) == t"14"
           case _                                   => false
 
       test(m"a `val` definition shows its name, value and type"):
@@ -1047,20 +1072,21 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert:
           case Repl.Outcome.Ran(_, value, _, name, tpe) =>
-            value == t"42" && name == t"x" && tpe.let(_.text) == t"Int"
+            shown(value) == t"42" && name == t"x" && tpe.let(_.text) == t"Int"
 
           case _ => false
 
       // `List(1, 2, 3)` in a REPL line is the STDLIB list (the REPL compiles user code with the
       // ordinary predef), which has no `Inspectable` instance since Soundness #1693 moved the
       // collection instances onto the prelude's opaque types — so it renders through
-      // `InspectRender`'s `toString` fallback, as `List(1, 2, 3)` rather than the old `[1, 2, 3]`.
+      // the exhibit's `toString` fallback, as `List(1, 2, 3)` rather than the old `[1, 2, 3]`.
       test(m"a `var` definition shows its name, value and type"):
         isolated:
           Opened(Repl()).interpret(t"var y = List(1, 2, 3)")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, name, _)  => value == t"List(1, 2, 3)" && name == t"y"
+          case Repl.Outcome.Ran(_, value, _, name, _) =>
+            shown(value) == t"List(1, 2, 3)" && name == t"y"
           case _                                       => false
 
       test(m"a `val` definition still persists for later lines"):
@@ -1070,7 +1096,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"x + 1")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _)  => value == t"43"
+          case Repl.Outcome.Ran(_, value, _, _, _)  => shown(value) == t"43"
           case _                                    => false
 
       test(m"a `lazy val` shows its type without being forced"):
@@ -1081,7 +1107,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"forced")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _)  => value == t"false"
+          case Repl.Outcome.Ran(_, value, _, _, _)  => shown(value) == t"false"
           case _                                    => false
 
       test(m"a `def` shows its signature with the written return type, uninvoked"):
@@ -1333,24 +1359,24 @@ object Tests extends Suite(m"Flame Tests"):
           Opened(Repl()).react(0, t"1 + 1")
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, tpe, _, _, _, _, _) => value == t"2" && tpe.present
-          case _                                               => false
+          case reply: Repl.Reply.Ran => valueOf(reply) == t"2" && reply.tpe.present
+          case _                     => false
 
       test(m"a Unit result shows neither a value nor a type"):
         isolated:
           Opened(Repl()).react(0, t"println(\"hi\")")
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, tpe, _, _, _, _, _) => value.absent && tpe.absent
-          case _                                               => false
+          case reply: Repl.Reply.Ran => valueOf(reply).absent && reply.tpe.absent
+          case _                     => false
 
       test(m"an import produces no result value"):
         isolated:
           Opened(Repl()).react(0, t"import scala.collection.mutable.*")
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, tpe, _, _, _, _, _) => value.absent && tpe.absent
-          case _                                               => false
+          case reply: Repl.Reply.Ran => valueOf(reply).absent && reply.tpe.absent
+          case _                     => false
 
       test(m"a type error is reported as Rejected with notices"):
         isolated:
@@ -1373,9 +1399,11 @@ object Tests extends Suite(m"Flame Tests"):
           Opened(Repl()).react(0, t"throw new RuntimeException(\"boom\")")
 
       . assert:
-          case Repl.Reply.Threw(_, _, diagnostics, _, _, _) =>
-            diagnostics.contains(t"RuntimeException") && diagnostics.contains(t"boom") &&
-              diagnostics.contains(t".scala")
+          case threw: Repl.Reply.Threw =>
+            val trace: Text = problemsOf(threw)
+
+            trace.contains(t"RuntimeException") && trace.contains(t"boom") &&
+              trace.contains(t".scala")
 
           case _ => false
 
@@ -1433,12 +1461,12 @@ object Tests extends Suite(m"Flame Tests"):
     suite(m"REPL result rendering"):
       given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
 
-      test(m"an expression's value is rendered via Inspectable"):
+      test(m"an expression's value is rendered by its exhibit"):
         isolated:
           Opened(Repl()).interpret(t"21 * 2")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.let(_ == t"42").or(false)
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).let(_ == t"42").or(false)
           case _                                   => false
 
       test(m"a type/class definition renders no value"):
@@ -1457,7 +1485,7 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert:
           case (Repl.Outcome.Ran(_, _, _, name, _), Repl.Outcome.Ran(_, value, _, _, _)) =>
-            name == t"list" && value.let(_ == t"3").or(false)
+            name == t"list" && shown(value).let(_ == t"3").or(false)
 
           case _ => false
 
@@ -1778,6 +1806,51 @@ object Tests extends Suite(m"Flame Tests"):
 
           case _ => false
 
+      test(m"a reply's blocks are told apart: what it printed, and its value without its name"):
+        isolated:
+          val reply = exhibiting.react(0, t"val n = { println(\"hi\"); 40 + 2 }")
+          val parts: Blocks.Parts = Blocks.parts(reply)
+          (texts(parts.output), parts.problems.size, valueOf(reply), texts(Blocks.of(reply)))
+
+      . assert: (output, problems, value, whole) =>
+          output.contains(t"hi") && problems == 0 && value == t"42" && whole.contains(t"n = ") &&
+            whole.contains(t": Int")
+
+      test(m"a rejected line's blocks are all of what is wrong, and it has no value"):
+        isolated:
+          val reply = exhibiting.react(0, t"val n: Int = \"hello\"")
+          val parts: Blocks.Parts = Blocks.parts(reply)
+          (parts.output.size, parts.problems.size, parts.value.absent, problemsOf(reply))
+
+      . assert: (output, problems, valueless, text) =>
+          output == 0 && problems == 1 && valueless && text.contains(t"Required: Int")
+
+      test(m"a line which evaluates to Unit has what it printed, and no value"):
+        isolated:
+          val reply = exhibiting.react(0, t"println(\"hi\")")
+          (Blocks.parts(reply).output.size, valueOf(reply))
+
+      . assert(_ == (1, Unset))
+
+      test(m"the REST API's answer says a value, and what is wrong, as plain text"):
+        isolated:
+          val repl = exhibiting
+          val ran: ApiResult = apiResult(repl.react(0, t"1 + 1"))
+          val rejected: ApiResult = apiResult(repl.react(1, t"val n: Int = \"hello\""))
+          val threw: ApiResult = apiResult(repl.react(2, t"sys.error(\"boom\")"))
+
+          ( (ran.status, ran.value, ran.tpe, ran.base, ran.diagnostics),
+            (rejected.status, rejected.value, rejected.diagnostics),
+            (threw.status, threw.diagnostics.contains(t"RuntimeException: boom")) )
+
+      // The diagnostic has the compiler's bolt code for it, between its severity and its message.
+      . assert: (ran, rejected, threw) =>
+          ran == (t"ran", t"2", t"2", t"Int", t"") &&
+            rejected(0) == t"error" && rejected(1) == t"" &&
+            rejected(2).starts(t"error: ↯/p.") &&
+            rejected(2).ends(t" Found:    \"hello\" Required: Int") &&
+            threw == (t"error", true)
+
       test(m"a rejection's diagnostics are diagnostics of failure"):
         isolated(exhibiting.react(0, t"val n: Int = \"hello\""))
 
@@ -2016,17 +2089,19 @@ object Tests extends Suite(m"Flame Tests"):
 
       test(m"Flame has words in thirteen languages, a region's as its language's, else English"):
         def said(tongue: Optional[Text]): Text =
-          given Locale[Phrases.Spoken] = Phrases.locale(tongue)
+          given Locale[pyrocosm.Tongue.Chrome] =
+            pyrocosm.Tongue.locale(tongue.lay(Nil: List[Text])(List(_)))
+
           Phrases.sessions()
 
-        ( Phrases.spoken.stdlib.size, said(t"de-AT"), said(t"ja"), said(t"ko"), said(t"nl"),
+        ( pyrocosm.Tongue.chrome.stdlib.size, said(t"de-AT"), said(t"ja"), said(t"ko"), said(t"nl"),
           said(Unset) )
 
       . assert(_ == (13, t"Sitzungen", t"セッション", t"세션", t"Sessions", t"Sessions"))
 
       test(m"a reader is given the first of their languages Flame has words for"):
         def said(languages: List[Text]): Text =
-          given Locale[Phrases.Spoken] = Phrases.locale(pyrocosm.Audience(languages))
+          given Locale[pyrocosm.Tongue.Chrome] = pyrocosm.Audience(languages).locale()
           Phrases.warmingUp()
 
         (said(List(t"nl", t"pt-BR", t"fr")), said(List(t"nl")), said(Nil))
@@ -2043,7 +2118,7 @@ object Tests extends Suite(m"Flame Tests"):
 
             (title, texts(interface.transcript().to[List]))
 
-          val japanese: Locale[Phrases.Spoken] = Phrases.locale(t"ja")
+          val japanese: Locale[pyrocosm.Tongue.Chrome] = pyrocosm.Tongue.locale(List(t"ja"))
           (shown(ReplInterface.Options(locale = japanese)), shown(ReplInterface.Options()))
 
       . assert: (japanese, english) =>
@@ -2772,6 +2847,28 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert(_.contains(Repl.messages.switched(t"other")))
 
+      test(m"the session a page is in is the chosen row of its list, and a press of another asks"):
+        isolated:
+          val (engine, interface) = fresh(ReplInterface.Options(navigation = true))
+          interface.handle(Event.Submitted(interface.field.input, t"/session other"))
+
+          val id =
+            engine.requests.sweep { case Repl.Request.Session(id, t"other") => id }.head.or(0)
+
+          val sessions = List(t"default", t"other")
+          engine.answer(id, Repl.Reply.Session(id, t"other", sessions, Repl.SessionOutcome.Joined))
+
+          val items: List[Block.Item] = interface.sessions().to[List].bind:
+            case Block.Listing(_, items) => items
+            case _                       => Nil
+
+          items.head.let(_.action).let: action => interface.handle(Event.Pressed(action))
+          val asked = engine.requests.sweep { case Repl.Request.Session(_, t"default") => true }
+
+          (items.map(_.selected), items.map { item => texts(item.content) }, asked.size)
+
+      . assert(_ == (List(false, true), List(t"default", t"other"), 1))
+
       test(m"submissions join the history and are persisted"):
         isolated:
           // Recorded newest-first, as elsewhere in this harness, and reversed when read.
@@ -2820,6 +2917,99 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert(_ == (1, 0))
 
+      // The compiler a session keeps open has a thread of its own, which only retiring it
+      // ends: so a session which ends retires its compiler, and so does a `Repl` let go.
+      test(m"a session which ends retires its compiler"):
+        isolated:
+          val sessions = Opened(Sessions())
+          val connection = sessions.connection(_ => ())
+          connection.respond(Repl.Request.Submit(1, t"1 + 1"))
+
+          val compiler: Optional[pyrocosm.CompilerSession] =
+            sessions.session(connection.currentName).let(_.compiler)
+
+          val before: Optional[Boolean] = compiler.let(_.alive)
+          connection.close()
+          (before, compiler.let(_.alive))
+
+      . assert(_ == (true, false))
+
+      test(m"closing every session retires the compiler of each"):
+        isolated:
+          val sessions = Opened(Sessions())
+          val connection = sessions.connection(_ => ())
+          connection.respond(Repl.Request.Create(1, t"kept"))
+          connection.respond(Repl.Request.Submit(2, t"1 + 1"))
+
+          val compiler: Optional[pyrocosm.CompilerSession] =
+            sessions.session(t"kept").let(_.compiler)
+
+          val before: Optional[Boolean] = compiler.let(_.alive)
+          sessions.close()
+          (before, compiler.let(_.alive))
+
+      . assert(_ == (true, false))
+
+      test(m"a compiler session which has died is retired, and its replacement is alive"):
+        isolated:
+          val repl = Opened(Repl())
+          repl.react(1, t"val kept = 20")
+          val first: Optional[pyrocosm.CompilerSession] = repl.compiler
+          repl.sabotage()
+          repl.react(2, t"kept + 1")
+          val second: Optional[pyrocosm.CompilerSession] = repl.compiler
+          (first.let(_.alive), first.let(_.retire()), second.let(_.alive))
+
+      . assert(_ == (false, false, true))
+
+      // One set of sessions is every front-end's (`FlameSessions`): what a line defines through
+      // one connection is there for another which joins the session.
+      test(m"what one connection defines in a session, another which joins it can use"):
+        isolated:
+          val sessions = Opened(Sessions())
+          val first = sessions.connection(_ => ())
+          val second = sessions.connection(_ => ())
+          first.respond(Repl.Request.Create(1, t"shared"))
+          first.respond(Repl.Request.Submit(2, t"val kept = 41"))
+          second.respond(Repl.Request.Join(3, t"shared"))
+          second.respond(Repl.Request.Submit(4, t"kept + 1"))
+
+      . assert:
+          case reply: Repl.Reply.Ran => valueOf(reply).let(_ == t"42").or(false)
+          case _                     => false
+
+      // A session the REST API starts is nobody's connection's, so the end of a connection
+      // which joined it is not the end of it.
+      test(m"a lasting session outlives a connection which joined it"):
+        isolated:
+          val sessions = Opened(Sessions())
+          val name: Text = sessions.create(lasting = true)
+          val connection = sessions.connection(_ => ())
+          connection.respond(Repl.Request.Join(1, name))
+          connection.close()
+          sessions.names == List(name)
+
+      . assert(_ == true)
+
+      test(m"the daemon's sessions are one set, which stopping the service closes"):
+        isolated:
+          val name: Text = FlameSessions.sessions.create(lasting = true)
+          FlameSessions.sessions.session(name).let(_.react(1, t"1 + 1"))
+
+          val compiler: Optional[pyrocosm.CompilerSession] =
+            FlameSessions.sessions.session(name).let(_.compiler)
+
+          val before: (List[Text], Optional[Boolean]) = (FlameSessions.names, compiler.let(_.alive))
+          FlameSessions.stop()
+          (before == (List(name), true), FlameSessions.names, compiler.let(_.alive))
+
+      . assert(_ == (true, Nil, false))
+
+      test(m"the daemon's sessions are a service it always runs, on no port"):
+        (FlameSessions.keyword, FlameSessions.always, FlameSessions.port, FlameSessions.bound)
+
+      . assert(_ == (t"sessions", true, 0, Unset))
+
       test(m"a session started under a chosen name outlives the connection that started it"):
         isolated:
           val sessions = Opened(Sessions())
@@ -2855,8 +3045,8 @@ object Tests extends Suite(m"Flame Tests"):
           connection.respond(Repl.Request.Submit(4, t"kept + 1"))
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, _, _, _, _, _, _) => value.let(_ == t"42").or(false)
-          case _                                             => false
+          case reply: Repl.Reply.Ran => valueOf(reply).let(_ == t"42").or(false)
+          case _                     => false
 
       test(m"a request answered after its connection has ended starts no session"):
         isolated:
@@ -2883,8 +3073,8 @@ object Tests extends Suite(m"Flame Tests"):
             service.stop()
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, tpe, _, _, _, _, _) =>
-            value.let(_ == t"2").or(false) && tpe.let(_.text == t"2").or(false)
+          case reply: Repl.Reply.Ran =>
+            valueOf(reply).let(_ == t"2").or(false) && reply.tpe.let(_.text == t"2").or(false)
 
           case _ =>
             false
@@ -2925,8 +3115,8 @@ object Tests extends Suite(m"Flame Tests"):
             service.stop()
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, _, _, _, _, _, _) => value.let(_ == t"42").or(false)
-          case _                                             => false
+          case reply: Repl.Reply.Ran => valueOf(reply).let(_ == t"42").or(false)
+          case _                     => false
 
       test(m"sessions are independent and each has a distinct name"):
         isolated:
@@ -3099,8 +3289,8 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert:
           case Repl.Outcome.Ran(_, value, _, _, _) =>
-            value.let(_.contains(t"/tmp/flame-client")).or(false) &&
-              value.let(_.contains(t"present")).or(false)
+            shown(value).let(_.contains(t"/tmp/flame-client")).or(false) &&
+              shown(value).let(_.contains(t"present")).or(false)
 
           case _ =>
             false
@@ -3117,7 +3307,8 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"summon[WorkingDirectory].directory()")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.let(_.contains(t"/mine")).or(false)
+          case Repl.Outcome.Ran(_, value, _, _, _) =>
+            shown(value).let(_.contains(t"/mine")).or(false)
           case _                                   => false
 
       // `emptyEnvironment` answers `Unset` (rendered `○`) where the ambient one would give a path;
@@ -3131,7 +3322,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"summon[Environment].variable(t\"HOME\")")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.let(_.contains(t"○")).or(false)
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).let(_.contains(t"○")).or(false)
           case _                                   => false
 
       // Over the wire: a `Context` request files the connecting client's values on its session.
@@ -3153,8 +3344,8 @@ object Tests extends Suite(m"Flame Tests"):
             service.stop()
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, _, _, _, _, _, _) =>
-            value.let(_.contains(t"/tmp/flame-over-the-wire")).or(false)
+          case reply: Repl.Reply.Ran =>
+            valueOf(reply).let(_.contains(t"/tmp/flame-over-the-wire")).or(false)
 
           case _ =>
             false
@@ -3331,7 +3522,7 @@ object Tests extends Suite(m"Flame Tests"):
       def primed()(using Monitor, System, Probate)
       :   (Sessions[3.9]#Connection, () => List[Repl.Reply]) =
 
-        val sessions = Opened(Sessions[3.9](Repl.Rendering.Inspect, frontend = true))
+        val sessions = Opened(Sessions[3.9](Repl.Rendering.plain, frontend = true))
         val lock = Mutex()
         var sent: List[Repl.Reply] = Nil
         val connection = sessions.connection: reply => lock { sent = reply :: sent }
@@ -3373,9 +3564,9 @@ object Tests extends Suite(m"Flame Tests"):
           (connection.respond(Repl.Request.Submit(2, t"1 + 1")), plain.react(2, t"1 + 1"))
 
       . assert:
-          case ( Repl.Reply.Ran(_, value, _, tpe, name, _, _, _, _),
-                 Repl.Reply.Ran(_, value2, _, tpe2, name2, _, _, _, _) ) =>
-            value == value2 && tpe == tpe2 && name == name2 && name.present
+          case (primed: Repl.Reply.Ran, unprimed: Repl.Reply.Ran) =>
+            valueOf(primed) == valueOf(unprimed) && valueOf(primed).present &&
+              primed.tpe == unprimed.tpe && primed.name == unprimed.name && primed.name.present
 
           case _ =>
             false
@@ -3386,8 +3577,8 @@ object Tests extends Suite(m"Flame Tests"):
           connection.respond(Repl.Request.Submit(2, t"40 + 2"))
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, _, _, _, _, _, _) => value.lay(false)(_.contains(t"42"))
-          case _                                             => false
+          case reply: Repl.Reply.Ran => valueOf(reply).lay(false)(_.contains(t"42"))
+          case _                     => false
 
       test(m"a setting changed in a primed session is followed by a line that runs"):
         isolated:
@@ -3397,14 +3588,19 @@ object Tests extends Suite(m"Flame Tests"):
           connection.respond(Repl.Request.Submit(3, t"40 + 2"))
 
       . assert:
-          case Repl.Reply.Ran(_, value, _, _, _, _, _, _, _) => value.lay(false)(_.contains(t"42"))
-          case _                                             => false
+          case reply: Repl.Reply.Ran => valueOf(reply).lay(false)(_.contains(t"42"))
+          case _                     => false
 
     suite(m"Command line"):
       test(m"every status of Flame's own is in 32–99, and no two are the same"):
         pyrocosm.Harness.statuses(statuses)
 
       . assert(_ == Nil)
+
+      test(m"Flame has a web front-end to serve, behind the hub unless it is given a port"):
+        Flame.web.let(_.port)
+
+      . assert(_ == 0)
 
       test(m"Flame declares the six statuses its commands end with"):
         statuses.map(_.code)
@@ -3521,7 +3717,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"shifted(5)")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.let(_ == t"105").or(false)
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).let(_ == t"105").or(false)
           case _                                   => false
 
       test(m"a lifted def captures an enclosing method parameter"):
@@ -3536,7 +3732,7 @@ object Tests extends Suite(m"Flame Tests"):
         session(40)
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.let(_ == t"42").or(false)
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).let(_ == t"42").or(false)
           case _                                   => false
 
       test(m"a lifted def can reference both a block binding and an outside value"):
@@ -3552,7 +3748,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"total")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.let(_ == t"105").or(false)
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).let(_ == t"105").or(false)
           case _                                   => false
 
       test(m"a lifted def references a field of an enclosing object, tracking changes"):
@@ -3562,7 +3758,7 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert:
           case (Repl.Outcome.Ran(_, before, _, _, _), Repl.Outcome.Ran(_, after, _, _, _)) =>
-            before.let(_ == t"2").or(false) && after.let(_ == t"7").or(false)
+            shown(before).let(_ == t"2").or(false) && shown(after).let(_ == t"7").or(false)
 
           case _ =>
             false
@@ -3594,7 +3790,7 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"ListBuffer(9, 9).sum")   // a later line uses it directly
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.let(_ == t"18").or(false)
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).let(_ == t"18").or(false)
           case _                                   => false
 
       test(m"a block-local var can be reassigned from a REPL line"):
@@ -3608,5 +3804,5 @@ object Tests extends Suite(m"Flame Tests"):
           repl.interpret(t"counter")
 
       . assert:
-          case Repl.Outcome.Ran(_, value, _, _, _) => value.let(_ == t"15").or(false)
+          case Repl.Outcome.Ran(_, value, _, _, _) => shown(value).let(_ == t"15").or(false)
           case _                                   => false

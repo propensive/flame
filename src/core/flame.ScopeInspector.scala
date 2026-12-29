@@ -80,13 +80,13 @@ import vacuous.*
 //
 // The driver is persistent — it keeps the classpath's symbol table across runs, so after a first
 // run of well under a second, a probe costs tens of milliseconds — and, like the warm compiler
-// session (`Repl.Warm`), lives on ONE dedicated thread with a generous stack: dotc pins a context
-// base to the thread of its first run, and typing against the whole Soundness classpath recurses
-// deeply. A caller hands over the source and waits for the answer, bounded by `timeout`; any
-// failure is simply "no information". One limit of the persistence: the driver enumerates a
-// package's classes once, so a wrapper object compiled AFTER it opened (the next submitted line)
-// is invisible to it, and its history import fails — which is why `Repl#scopeAt` keys the
-// inspector on the session's line index and opens a fresh one per submitted line.
+// session (`CompilerSession`), lives on ONE dedicated thread with a generous stack: dotc pins a
+// context base to the thread of its first run, and typing against the whole Soundness classpath
+// recurses deeply. A caller hands over the source and waits for the answer, bounded by `timeout`;
+// any failure is simply "no information". One limit of the persistence: the driver enumerates a
+// package's classes once, so a wrapper object compiled AFTER it opened (the next submitted line) is
+// invisible to it, and its history import fails — which is why `Repl#scopeAt` keys the inspector on
+// the session's line index and opens a fresh one per submitted line.
 object ScopeInspector:
   // The expression appended where the next statement would go. Fully-qualified, so it resolves
   // under any predef the session compiles with; typed `Nothing`, so it conforms to any expected

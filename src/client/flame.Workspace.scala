@@ -35,7 +35,7 @@ package flame
 import soundness.*
 
 import filesystemBackends.javaBaseFilesystem
-import pyrocosm.Tool
+import pyrocosm.{Filing, Tool}
 
 // What a launch of the REPL is configured with. Every key is a `Setting` (`flame.ui`), read
 // through the cascade every Pyrocosm tool shares: its flag, then the `flame.*` system property,
@@ -102,15 +102,9 @@ object Workspace:
   // The `.pyrocosm/flame/history` file at or above `directory`, where there is one: the nearest
   // `.pyrocosm/flame` directory is sought upwards, as it was when the history was kept in it.
   def formerHistory(directory: Text): Optional[Text] =
-    safely:
-      val start: Path on Linux = directory.as[Path on Linux]
-
-      (start :: start.ancestors)
-      . map: dir => dir / Name[Linux](t".pyrocosm") / Name[Linux](t"flame")
-      . filter(_.existent())
-      . head
-      . let: dir => dir / Name[Linux](t"history")
-      . let: file => if file.existent() then file.encode else Unset
+    Filing.nearest(directory, t".pyrocosm", t"flame").let: (found: Path on Linux) =>
+      safely(found / Name[Linux](t"history")).let: (file: Path on Linux) =>
+        if Filing.exists(file) then file.encode else Unset
 
   // Where the history of the project at `root` is kept: `history` in Flame's state for it.
   def historyFile(root: Text)(using Environment): Optional[Text] =

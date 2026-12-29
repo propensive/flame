@@ -42,17 +42,9 @@ import ambience.workingDirectories.javaBaseWorkingDirectory
 import anticipation.*
 import denominative.*
 import proscenium.dysasymptotics.linearSize
-// `stackTraceTeletype` must be named: it is a given, and a wildcard import does not bring givens
-// into scope. Without it, escapade's generic `Showable`-based `Teletypeable` still applies, so the
-// trace renders — silently unstyled, with no compile error. It lives under
-// `digression.teletypeables`, where the API-nesting drive homed it (it was a top-level given in
-// `digression` before, and in escapade before that), so the named import is what keeps that move
-// honest: a relocation breaks the build here rather than quietly costing the trace its colour.
-import digression.*, digression.teletypeables.stackTraceTeletype
-import escapade.*, termcapDefinitions.xtermTrueColorTermcap
+import digression.*
 import gossamer.*
 import hellenism.Classloader
-import hieroglyph.*, textMetrics.uniformMetric
 // Resolve each frame against the TASTy and SMAP of the class it names, rather than taking the JVM's
 // erased view of it. `StackTrace(throwable)` takes a `StackTrace.Resolver`, and digression's
 // companion supplies a no-op one — digression deliberately has no classpath to read — so WITHOUT
@@ -63,14 +55,12 @@ import hieroglyph.*, textMetrics.uniformMetric
 import hyperbole.stackResolutions.tastyStackResolution
 import rudiments.starts
 
-// Renders the stack trace of an exception thrown by user code (under `strategies.throwUnsafely`) to
-// a coloured, truecolor-ANSI listing, for the REPL's `Threw` reply. Uses Soundness `digression`:
-// `StackTrace(throwable)` captures the frames — resolved through hyperbole, so each names the
-// source definition it was compiled from and carries the chain of inlines it came through — and
-// escapade renders `StackTrace` to a `Teletype` (its exception class + message, then each frame's
-// class·method and file:line, with a `↳` sub-row per inline level) via digression's default
-// `StackTrace.Palette`. The internal REPL/JVM plumbing above the user's wrapper object is trimmed
-// off.
+// The stack trace of an exception thrown by user code (under `strategies.throwUnsafely`), for the
+// REPL's `Threw` reply. Uses Soundness `digression`: `StackTrace(throwable)` captures the frames —
+// resolved through hyperbole, so each names the source definition it was compiled from and
+// carries the chain of inlines it came through — and the trace becomes a block of Pyrocosm's
+// model (`Blocks.trace`), which each front-end draws. The internal REPL/JVM plumbing above the
+// user's wrapper object is trimmed off.
 //
 // An inline chain is only recoverable where the frame's own classfile carries a JSR-45 SMAP: the
 // Soundness jars ship one, flame's own classes get one from `-Xjsr45` in its build, and a user's
@@ -100,7 +90,3 @@ object StackTraceRender:
     val trace: StackTrace = StackTrace(error)
     val last:  Int        = lastUserFrame(error)
     if last < 0 then trace else trace.dropRight(trace.frames.size - 1 - last)
-
-  def render(error: Throwable)(using Classloader): Text =
-    val trimmed: StackTrace = this.trimmed(error)
-    trimmed.teletype.render(xtermTrueColorTermcap)

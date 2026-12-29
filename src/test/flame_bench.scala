@@ -54,7 +54,7 @@ import threads.platformThreads
 //   --settle      wait, before a session's first line, until its warm-up is over, and print when
 //                 each step of it was reported (with `--sessions`)
 //   --probes <f>  submit the lines of the file `f` instead of the built-in ones
-//   --inspect     render as text, and print why a line was rejected
+//   --inspect     print why a line was rejected
 //   --sessions    open the session through `Sessions` and a `Connection`, as a front-end does,
 //                 rather than as a bare `Repl`
 //
@@ -86,8 +86,13 @@ def firstLine(args0: String*): Unit =
 
   val inspect: Boolean = arguments.has(t"--inspect")
 
-  val rendering: Repl.Rendering =
-    if inspect then Repl.Rendering.Inspect else Repl.Rendering.Exhibit(true)
+  val rendering: Repl.Rendering = Repl.Rendering.Exhibit(true)
+
+  // Why a line was rejected: each of its diagnostics, as a terse report's line.
+  def why(reply: Repl.Reply): Text =
+    Blocks.of(reply).sweep { case diagnostic: pyrocosm.Block.Diagnostic => diagnostic }
+    . map(pyrocosm.Reports.line(_))
+    . join(t" / ")
 
   val builtin: List[Text] =
     List
@@ -119,8 +124,8 @@ def firstLine(args0: String*): Unit =
   def kind(reply: Optional[Repl.Reply]): Text = reply match
     case _: Repl.Reply.Ran => t"ran"
 
-    case Repl.Reply.Rejected(_, diagnostics, _, _) =>
-      if inspect then t"rejected: ${diagnostics.keep(300).sub(t"\n", t" / ")}" else t"rejected"
+    case rejected: Repl.Reply.Rejected =>
+      if inspect then t"rejected: ${why(rejected).keep(300)}" else t"rejected"
 
     case _: Repl.Reply.Threw    => t"threw"
     case _: Repl.Reply.Crashed  => t"crashed"
@@ -289,7 +294,7 @@ def longSession(args0: String*): Unit =
   supervise:
     // A session, and how many lines it holds: every line it did not refuse.
     class Aged():
-      val repl = Repl.make[3.9](Repl.Prelude.empty, Repl.Rendering.Inspect)
+      val repl = Repl.make[3.9](Repl.Prelude.empty, Repl.Rendering.plain)
       var size: Int = 0
       var next: Int = 0
 
@@ -380,7 +385,7 @@ def longSession(args0: String*): Unit =
     // of its own, is warmed up as a front-end's is, has a line or two submitted to it, and is
     // then let go — without the session being closed, unless `--close` ends the connection.
     def abandoned(): Unit =
-      val sessions = Sessions(Repl.Rendering.Inspect, frontend = true)
+      val sessions = Sessions(Repl.Rendering.plain, frontend = true)
 
       out.println:
         String.format

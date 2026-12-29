@@ -1,7 +1,7 @@
 //| mill-version: 1.1.5
 //| mill-jvm-version: temurin:25
 //| mill-jvm-opts: ["-Xss64m", "-XX:NonProfiledCodeHeapSize=250m", "-XX:ReservedCodeCacheSize=500m"]
-//| mvnDeps: ["dev.propensive:crux-mill:0.1.1"]
+//| mvnDeps: ["dev.propensive:crux-mill:0.1.4"]
 
 package build
 
@@ -139,7 +139,6 @@ object settings:
     "mandible-core",         // /bytecode: classfile disassembly
     "delicious-core",        // -Xsemantic-diagnostics markup
     "delicious-scala",       // the TASTy-unpickling Reifier
-    "delicious-ansi",
     "stenography-core",      // type rendering
     "prophesy-core",         // keyword completions
     "harlequin-core",        // syntax highlighting
@@ -166,7 +165,6 @@ object settings:
     "aperture-core",
     "denominative-core",
     "hieroglyph-core",       // character encodings
-    "tessellate-core",       // Flow.wrap: word-wrapping a diagnostic's prose
     // Everyday libraries a REPL user expects from `import soundness.*`:
     "gossamer-core", "rudiments-core", "contingency-core", "vacuous-core", "aviation-core",
     "quantitative-core", "quantitative-units", "hypotenuse-core", "kaleidoscope-core",
@@ -228,6 +226,15 @@ object settings:
 
       val dirty: Boolean = os.proc("git", "status", "--porcelain").call(cwd = root).out.text().trim.nonEmpty
       s"$nextVersion-${tree.take(12)}${if dirty then "-dirty" else ""}"
+
+  // The day a build of flame was made, written beside its version as
+  // `META-INF/pyrocosm/flame/date` (`flame about`): `FLAME_RELEASE_DATE` when it is set, and
+  // otherwise the date of HEAD's commit, as `YYYY-MM-DD`, so that the same commit always builds
+  // the same jar.
+  def buildDate(env: Map[String, String]): String =
+    env.get("FLAME_RELEASE_DATE").filter(_.nonEmpty).getOrElse:
+      val root = mill.api.BuildCtx.workspaceRoot
+      os.proc("git", "log", "-1", "--format=%cs").call(cwd = root).out.text().trim
 
 // The propensive libraries this build depends on, pinned in etc/refs (the format, the snapshot flow
 // and the shared scripts are documented in propensive/.github): each is a release `X.Y.Z`, or a
@@ -338,20 +345,23 @@ object flame extends Project:
     // lives here and the resource is read through the thread's context classloader, which sees
     // the client jar under Burdock.
     def buildVersion = Task.Input(settings.buildVersion(Task.env))
+    def buildDate = Task.Input(settings.buildDate(Task.env))
 
     override def resources = Task:
-      val file = Task.dest / "META-INF" / "pyrocosm" / "flame" / "version"
-      os.write.over(file, buildVersion() + "\n", createFolders = true)
+      val directory = Task.dest / "META-INF" / "pyrocosm" / "flame"
+      os.write.over(directory / "version", buildVersion() + "\n", createFolders = true)
+      os.write.over(directory / "date", buildDate() + "\n", createFolders = true)
       super.resources() ++ Seq(PathRef(Task.dest))
 
-  // An alternative, web-based front-end (`flame.web`): serves a page and forwards REPL input/output
-  // over a WebSocket, driving the same `core` engine as the CLI client. Published as
-  // `dev.propensive:flame-web`; still assembled directly by `make web`, hence `finalMainClass`.
+  // The web front-end's parts: what a serving of the web REPL shares between its pages, and
+  // the REST API beside them, driving the same `core` engine as the CLI client. Published as
+  // `dev.propensive:flame-web`. It has no entry point of its own: the client serves it, as
+  // every tool's web front-end is served (`flame serve`).
   object web extends Component(core), Publishing:
     def mvnDeps = Task:
-      settings.webDeps(deps.soundness()) :+ mvn"dev.propensive:pyrocosm-web:${deps.pyrocosm()}"
-    def finalMainClass = "flame.web"
-    def prependShellScript = ""
+      settings.webDeps(deps.soundness())
+      :+ mvn"dev.propensive:pyrocosm-web:${deps.pyrocosm()}"
+      :+ mvn"dev.propensive:pyrocosm-terminal:${deps.pyrocosm()}"
 
   // The invocation point, ALONE in its own module (`src/launcher/flame_launcher.scala` — just the
   // `@main def repl = externalize(Client.run())`). It depends on `client`/`core`/`web` NOT as Mill

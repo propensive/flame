@@ -214,7 +214,9 @@ object Blocks:
     def gap(text: Text): Unit =
       val shown: Text = if ansi then text else SemanticRender.stripAnsi(text)
 
-      if shown.trim != t"" then
+      // Whether there is anything to show does not depend on the medium, so that a reply has
+      // as many blocks of output in one as in another (`parts` counts them).
+      if SemanticRender.stripAnsi(text).trim != t"" then
         val lines: List[Text] = shown.lines.skip(_ == t"", Rtl)
         var plain: List[Text] = Nil  // the preformatted lines in hand, in reverse
 
@@ -297,6 +299,62 @@ object Blocks:
 
   // A stack trace, trimmed to the user's frames, through the model's own exhibition.
   def trace(trace: StackTrace): Block = trace.exhibit
+
+  // A reply's blocks, told apart, for whoever shows the parts of a reply separately (the REST
+  // API, whose answer has a field for each): what the line printed, with what the engine said
+  // of it; what is wrong, which is the compiler's diagnostics, a stack trace or the notice of
+  // an interruption; and the value of the result line, without the binding and the type which
+  // stand about it there, since a reply says those itself.
+  case class Parts
+    ( output: List[Block], problems: List[Block], value: Optional[Inline | Block] )
+
+  private def diagnostic(block: Block): Boolean = block match
+    case Block.Diagnostic(_, _, _, _, _, _) => true
+    case _                                  => false
+
+  // The value within the blocks `result` made, given whether it was named and typed: one
+  // inline of a paragraph or one block of a group, between the binding and the type, or the
+  // block which is the whole result where there is neither.
+  private def valued(result: List[Block], named: Boolean, typed: Boolean)
+  :   Optional[Inline | Block] =
+
+    val before: Int = if named then 1 else 0
+    val after: Int = if typed then 1 else 0
+
+    result.head.let:
+      case block if !named && !typed => block
+      case Block.Paragraph(content)  => content.skip(before).skip(after, Rtl).head
+      case Block.Group(content)      => content.skip(before).skip(after, Rtl).head
+      case block                     => block
+
+  // The blocks of a reply which shows something: none, of any other.
+  def of(reply: Repl.Reply): List[Block] = reply match
+    case Repl.Reply.Ran(_, _, _, _, _, _, _, _, blocks) => decode(blocks)
+    case Repl.Reply.Threw(_, _, _, _, _, blocks)        => decode(blocks)
+    case Repl.Reply.Rejected(_, _, _, blocks)           => decode(blocks)
+    case Repl.Reply.Crashed(_, _, _, blocks)            => decode(blocks)
+    case Repl.Reply.Advised(_, _, _, blocks)            => decode(blocks)
+    case _                                              => Nil
+
+  // A reply's blocks are its output, then its diagnostics, then its result (`Repl#react`), and
+  // the output is as many blocks as `output` makes of the reply's own text and spans.
+  def parts(reply: Repl.Reply): Parts =
+    val all: List[Block] = of(reply)
+
+    reply match
+      case Repl.Reply.Ran(_, _, plain, tpe, name, _, _, spans, _) =>
+        val printed: Int = output(plain, spans, false).size
+        val rest: List[Block] = all.skip(printed)
+        val problems: List[Block] = rest.keep(diagnostic)
+        val result: List[Block] = rest.skip(problems.size)
+        Parts(all.keep(printed), problems, valued(result, name.present, tpe.present))
+
+      case Repl.Reply.Threw(_, plain, _, _, spans, _) =>
+        val printed: Int = output(plain, spans, false).size
+        Parts(all.keep(printed), all.skip(printed), Unset)
+
+      case _ =>
+        Parts(Nil, all, Unset)
 
   // Blocks on the wire: a TEL document of a group, empty for none (see `Repl.Reply`).
   // The wire form of a run of blocks: a product at the document's root, since a TEL document is

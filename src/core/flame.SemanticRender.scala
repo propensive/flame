@@ -34,171 +34,24 @@ package flame
 
 import anthology.Compiler.Notice
 import anticipation.*
-import delicious.*  // Markup, SemanticMessage, Reifier, `semantic` on Notice and `teletype`
-import denominative.*
-import escapade.*, termcapDefinitions.xtermTrueColorTermcap
+import delicious.*  // Markup, Reifier
+import escapade.*
 import gossamer.*
-import harlequin.*
-import iridescence.*
-import prepositional.*
 import pyrocosm.{Block, Notices}
 import rudiments.*
 import stenography.*
 import stenography.Syntax.Imports
-import tessellate.Flow
 import vacuous.*
-import FlameColours.srgb
 
-// Renders compiler notices for a REPL reply, re-rendering the TYPES embedded in each error message
-// through stenography and syntax-highlighting both them and any embedded CODE SAMPLES with
-// harlequin. Under `-Zsemantic-diagnostics` the compiler wraps every interpolated type of a message
-// in in-band markers carrying its pickled TASTy, and interpolated trees as `code` nodes;
-// `delicious` parses that into a `Markup` tree and its `Reifier` turns each type marker's TASTy
-// back into a `stenography.Syntax`. For `Inspect` the rendering is `delicious.ansi`'s `teletype`,
-// harlequin- highlighted code and types as coloured ANSI; for `Exhibit` the same tree becomes
-// Pyrocosm blocks (`blocks`). Both fall back to the compiler's own printed text for anything that
-// cannot be reified, and to the plain message when there is no semantic markup at all.
+// Renders compiler notices for a REPL reply as Pyrocosm's diagnostics, re-rendering the TYPES
+// embedded in each error message through stenography. Under `-Zsemantic-diagnostics` the
+// compiler wraps every interpolated type of a message in in-band markers carrying its pickled
+// TASTy, and interpolated trees as `code` nodes; `delicious` parses that into a `Markup` tree
+// and its `Reifier` turns each type marker's TASTy back into a `stenography.Syntax`. Anything
+// which cannot be reified falls back to the compiler's own printed text, and a notice with no
+// semantic markup at all to its plain message. How a diagnostic looks is each front-end's
+// affair, and Pyrocosm's renderers': there is no text rendering of Flame's own.
 object SemanticRender:
-  // The syntax palette, matched to the user's Zed theme "Propensive" — the single source of truth,
-  // shared with the CLI front-end (whose editor `given` delegates here), so a type or code sample
-  // in an error message is coloured exactly as it would be in the editor. (See the palette notes in
-  // `flame_client.scala`: an accent is a colour category; `scalaSymbol`/`scalaParenthesis` map to
-  // Zed's punctuation.bracket/operator respectively.)
-  val palette: ScalaSyntaxPalette = new Palette:
-    type Form = Srgb
-    def background:       Color in Srgb = srgb(FlameColours.background)
-    def foreground:       Color in Srgb = srgb(FlameColours.foreground)
-    def scalaError:       Color in Srgb = srgb(FlameColours.error)
-    def scalaNumber:      Color in Srgb = srgb(FlameColours.number)
-    def scalaString:      Color in Srgb = srgb(FlameColours.string)
-    def scalaTerm:        Color in Srgb = srgb(FlameColours.term)
-    def scalaType:        Color in Srgb = srgb(FlameColours.tpe)
-    def scalaKeyword:     Color in Srgb = srgb(FlameColours.keyword)
-    def scalaSymbol:      Color in Srgb = srgb(FlameColours.symbol)
-    def scalaParenthesis: Color in Srgb = srgb(FlameColours.operator)
-    def scalaModifier:    Color in Srgb = srgb(FlameColours.keyword)
-    def scalaComment:     Color in Srgb = srgb(FlameColours.comment)
-    def subdued:          Color in Srgb = srgb(FlameColours.subdued)
-    def accented:         Color in Srgb = srgb(FlameColours.foreground)
-    def margin:           Color in Srgb = srgb(FlameColours.margin)
-
-  // Renders `notices` to the diagnostics string. `reifier` reifies the TASTy of each type marker
-  // (`Unset` — no marker present, or the reifier could not be built — falls back to compiler text).
-  def render(notices: List[Notice], reifier: Optional[Reifier])(using Imports): Text =
-    notices.map { (notice: Notice) => renderNotice(notice, reifier) }.join(t"; ")
-
-  // The column at which a diagnostic's PROSE word-wraps in the terminal rendering. Neither the
-  // daemon nor basic mode knows the client terminal's true width, so this follows the compiler's
-  // own page-width convention. Embedded code samples are never wrapped; a single word (or type)
-  // longer than the width is emitted whole on its own line.
-  private val wrapWidth: Int = 80
-
-  private def renderNotice(notice: Notice, reifier: Optional[Reifier])(using Imports): Text =
-    notice.markup.let(SemanticMessage.parse(_)).lay(wrapPlain(notice.message)): message =>
-      ansiMessage(message, reifier).render(xtermTrueColorTermcap)
-
-  // ── ANSI (the CLI's `Inspect` mode) ──────────────────────────────────────────────────────────
-  // Mirrors `delicious.ansi`'s Teletype rendering (harlequin-highlighted code samples,
-  // stenography-rendered and type-position-highlighted types), but WORD-WRAPS the prose at
-  // `wrapWidth`: the flattened tree becomes a stream of `Piece`s — explicit line breaks, runs of
-  // spaces, prose words, and the highlighted types and code samples that must stay whole — which
-  // `flow` concatenates and hands to tessellate's `Flow.wrap` with the latter as unbreakable
-  // spans. Existing newlines and space runs are preserved verbatim, so the compiler's own
-  // alignment (`Found:    …`) survives; only overlong lines gain breaks, and never inside a type
-  // or a code sample.
-  private enum Piece:
-    case Break                   // an explicit newline in the message
-    case Space(run: Text)        // a run of spaces/tabs (dropped at a soft break)
-    case Word(styled: Teletype)  // a prose word, which may wrap
-    case Atom(styled: Teletype)  // a highlighted type or code sample: never broken inside
-
-  private def ansiMessage(message: SemanticMessage, reifier: Optional[Reifier])(using Imports)
-  :   Teletype =
-
-    given ScalaSyntaxPalette = palette
-
-    // Harlequin-highlights `text` in `context` as a Teletype. Called through the typeclass instance
-    // (`soundness.*` shadows escapade's generic `.teletype` extension with delicious's — see the
-    // note in `flame_client.colourful`).
-    def code(text: Text, context: Scala.Context): Teletype =
-      harlequin.syntaxHighlighting.unnumberedTeletypeable
-      . teletype(Scala.highlight(stripAnsi(text), context))
-
-    def pieces(nodes: List[Markup]): List[Piece] = nodes.flatMap(piece)
-
-    def piece(markup: Markup): List[Piece] = markup match
-      case Markup.Textual(text) => prose(text)
-      case Markup.Code(_, _)    => List(Piece.Atom(code(markup.plain, Scala.Context.Term)))
-
-      case typed: Markup.Typed =>
-        List(Piece.Atom(code(typeText(typed, reifier), Scala.Context.Type)))
-
-      case Markup.Symbolic(_, _, _, children) => pieces(children)
-      case Markup.Named(_, _, children)       => pieces(children)
-      case Markup.Spanned(_, _, children)     => pieces(children)
-
-      // A tree (of a missing given's search) holds, between its nodes, the text which draws
-      // it: in a terminal's text that drawing is the tree.
-      case Markup.Tree(_, children)           => pieces(children)
-      case Markup.Node(_, _, _, _, children)  => pieces(children)
-
-    flow(pieces(message.markup))
-
-  // Flows `pieces` into a Teletype wrapped at `wrapWidth` (see `ansiMessage`): the pieces are
-  // concatenated, each `Atom`'s extent in the plain text noted, and tessellate's `Flow` wraps
-  // the result with those extents unbreakable — so a type or code sample moves whole to the
-  // next line when it does not fit, and a newline inside a multi-line sample is a hard break.
-  private def flow(pieces: List[Piece]): Teletype =
-    import hieroglyph.textMetrics.uniformMetric
-
-    var content: Teletype       = e""
-    var length:  Int            = 0
-    var atoms:   List[Interval] = Nil
-
-    def append(styled: Teletype, width: Int): Unit =
-      content = content.append(styled)
-      length += width
-
-    pieces.each:
-      case Piece.Break      => append(e"\n", 1)
-      case Piece.Space(run) => append(e"$run", run.length)
-      case Piece.Word(word) => append(word, word.plain.length)
-
-      case Piece.Atom(atom) =>
-        val width = atom.plain.length
-        atoms = (length.z thru (length + width).u) :: atoms
-        append(atom, width)
-
-    Flow.wrap(content, wrapWidth, unbreakable = atoms.reverse).join(e"\n")
-
-  // Splits plain prose into `Piece`s: explicit breaks, runs of spaces/tabs, and words — preserving
-  // every character, so unwrapped text round-trips exactly.
-  private def prose(text: Text): List[Piece] =
-    val plain: Text = stripAnsi(text)
-
-    def blank(char: Char): Boolean = char == ' ' || char == '\t'
-
-    // Each step consumes one break, one run of spaces/tabs, or one word, and the accumulator is
-    // built in reverse and turned round at the end — the immutable equivalent of appending to a
-    // builder, and the same single pass.
-    def recur(rest: Text, pieces: List[Piece]): List[Piece] =
-      rest.head.lay(pieces.reverse): char =>
-        if char == '\n' then recur(rest.skip(1), Piece.Break :: pieces)
-        else if blank(char) then
-          val space: Text = rest.keep(blank)
-          recur(rest.skip(space.length), Piece.Space(space) :: pieces)
-        else
-          val word: Text = rest.keep: char => char != '\n' && !blank(char)
-          recur(rest.skip(word.length), Piece.Word(e"$word") :: pieces)
-
-    recur(plain, Nil)
-
-  // Word-wraps a PLAIN (no semantic markup) message for the terminal: `flow` with nothing to
-  // protect.
-  private def wrapPlain(text: Text): Text =
-    import hieroglyph.textMetrics.uniformMetric
-    Flow.wrap(text, wrapWidth).join(t"\n")
-
   // The stenography rendering of a type marker (Unset reifier, or a failed reification, falls back
   // to the compiler-printed text the marker also carries in `plain`).
   private def typeText(typed: Markup.Typed, reifier: Optional[Reifier])(using Imports): Text =

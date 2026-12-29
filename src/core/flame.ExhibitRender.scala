@@ -63,6 +63,11 @@ object ExhibitRender:
     else if text.starts(t"inline:") then unquoted(text.chomp(t"inline:").read[Tel].as[Inline])
     else Inline.Textual(text)
 
+  // Whether an encoded exhibit is that of the unit value, which a bare expression's result line
+  // does not show.
+  def unit(exhibit: Text): Boolean =
+    exhibit.starts(t"inline:") && safely(decode(exhibit) == Inline.Textual(t"()")).or(false)
+
   // An inspection that found no instance marks the `toString` it fell back on with curly
   // quotes; the exhibit shows that `toString` plainly.
   private def unquoted(inline: Inline): Inline = inline match
