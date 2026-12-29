@@ -35,16 +35,12 @@ package flame
 import scala.caps
 
 import soundness.*
-import classloaders.threadContextClassloader
 import codepages.utf8Codepage
 import formatting.compactJsonFormatting
 import logging.silentLogging
 import probates.awaitProbate
-import strategies.throwUnsafely
 import systems.javaBaseSystem
 import temporaryDirectories.systemTemporaryDirectory
-import threads.virtualThreads
-import webserverErrorPages.minimalErrorPage
 
 // The web front-end for the Flame REPL: Pyrocosm's `WebFrontend` showing the same
 // `ReplInterface` the terminal shows, with a `LocalEngine` calling the in-process sessions in
@@ -56,7 +52,7 @@ import webserverErrorPages.minimalErrorPage
 // the socket client, and the result joins the transcript.
 
 // The JSON REST API's request/response bodies (served alongside the browser UI and WebSocket — see
-// the `/api/…` routes in `serveHttp`). Flat case classes, so jacinta derives their JSON codecs
+// the `/api/…` routes in `restApi`). Flat case classes, so jacinta derives their JSON codecs
 // automatically.
 case class ApiEval(code: Text)                        // POST body for `/api/sessions/{name}/eval`
 case class ApiComplete(code: Text, offset: Int)  // POST body for `/api/sessions/{name}/complete`
@@ -268,60 +264,57 @@ private def restApi
     case _ => Unset
 
 
-// Serves the web REPL on `port`: the REPL interface on Pyrocosm's web frontend, a session per
-// page, with the REST API answering what the frontend does not. The embedded engine's compile
-// classpath comes from the supplied `Classloader`, so each caller passes the loader matching how
-// it was launched: the standalone `web` main uses the thread-context loader (correct when run
-// from the fat assembly), while the CLI client passes its `serverClassloader` (correct under the
-// Burdock/Ethereal launcher). Blocks until `quit` is fulfilled (the CLI completes it on Ctrl+C;
-// the standalone `web` main passes one that is never fulfilled and relies on the JVM's own
-// signal handling).
-def serveHttp
-  ( port:    Int,
-    quit:    Promise[Unit],
-    address: Optional[Text]       = Unset,
-    help:    List[Text] -> Map[Text, Text] = _ => Map(),
-    pages:   List[Text] -> Map[Text, Text] = _ => Map() )
-  ( using Monitor, System, Probate, Classloader )
-:   Unit =
+// The web REPL, as a serving of it shares it between its pages. Flame's `Tool.Web` is Pyrocosm's
+// `WebService`, made in the client, which has the command line's library; this is what it is
+// made of, which needs none of that: what is prepared once for a serving, and the opening of a
+// page.
+object WebRepl:
+  // What every page of one serving shares: the sessions a page may be in, and may switch
+  // between; the REST API, which answers what the front-end does not; and the opening of a
+  // page for its reader. Each was made under the serving's own `Monitor`, which the opening of
+  // a page is not given, so each holds it.
+  case class Served
+    ( sessions: Sessions[3.9],
+      api:      Http.Request -> Optional[Http.Response],
+      open:     pyrocosm.Audience -> ReplInterface )
 
-  given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
+  // Makes what a serving shares. The embedded engine's compile classpath comes from the
+  // `Classloader`, which is the caller's to choose, since it depends on how the process was
+  // launched. `help` gives Fuel's line about each of some names, and `pages` the page which
+  // documents each.
+  def prepare
+    ( help:  List[Text] -> Map[Text, Text] = _ => Map(),
+      pages: List[Text] -> Map[Text, Text] = _ => Map() )
+    ( using Monitor, System, Probate, Classloader )
+  :   Served =
 
-  // Each page auto-starts a fresh randomly-named session and may `/session`-switch to any other.
-  // Results are exhibited as blocks, without terminal colour.
-  val sessions = Sessions(Repl.Rendering.Exhibit(ansi = false), frontend = true)
+    given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
 
-  // The REST API's sessions are an INDEPENDENT registry, rendering results as plain text, so an
-  // API caller gets a `value` field it can use. API session names and browser session names never
-  // collide (separate `Sessions`).
-  val apiSessions = Sessions(Repl.Rendering.Inspect)
+    // Each page starts a fresh randomly-named session and may `/session`-switch to any other.
+    // Results are exhibited as blocks, without terminal colour.
+    val sessions = Sessions(Repl.Rendering.Exhibit(ansi = false), frontend = true)
 
-  val frontend: pyrocosm.WebFrontend =
-    caps.unsafe.unsafeAssumePure:
-      pyrocosm.WebFrontend(port, fallback = restApi(apiSessions, help)(_))
+    // The REST API's sessions are an INDEPENDENT registry, rendering results as plain text, so
+    // an API caller gets a `value` field it can use. API session names and browser session
+    // names never collide (separate `Sessions`).
+    val apiSessions = Sessions(Repl.Rendering.Inspect)
 
-  async:
-    // Each page is opened for its reader, in whose language Flame's own words are said.
-    frontend.attend: (audience: pyrocosm.Audience) =>
-      val engine: LocalEngine = caps.unsafe.unsafeAssumePure(LocalEngine(sessions))
-      val options =
-        ReplInterface.Options
-          ( navigation = true, quitAllowed = false, help = help, pages = pages,
-            locale = audience.locale() )
+    val api: Http.Request -> Optional[Http.Response] =
+      caps.unsafe.unsafeAssumePure(restApi(apiSessions, help)(_))
 
-      val interface: ReplInterface = caps.unsafe.unsafeAssumePure(ReplInterface(engine, options))
-      interface.start()
-      (interface.interface, interface.handle)
+    // A page is opened for its reader, in whose language Flame's own words are said. It may
+    // not stop the server, which is the daemon's to stop.
+    val open: pyrocosm.Audience -> ReplInterface =
+      caps.unsafe.unsafeAssumePure: (audience: pyrocosm.Audience) =>
+        val engine: LocalEngine = caps.unsafe.unsafeAssumePure(LocalEngine(sessions))
 
-  // Where the REPL is found: the address the caller gives (behind the machine's Pyrocosm hub,
-  // for a port of 0), or its own port.
-  import stdios.javaLangSystemStdio, termcapDefinitions.basicTermcap
-  Out.println(t"Serving the web REPL (press Ctrl+C to stop):")
-  Out.println(t"  ${address.or(t"http://localhost:$port/")}")
-  quit.attend()
-  frontend.stop()
+        val options: ReplInterface.Options =
+          ReplInterface.Options
+            ( navigation = true, quitAllowed = false, help = help, pages = pages,
+              locale = audience.locale() )
 
-@main
-def web(port: Int = 8080): Unit =
-  given Classloader = threadContextClassloader
-  supervise(serveHttp(port, Promise[Unit](), help = FuelHelp.here, pages = FuelHelp.pagesHere))
+        val interface: ReplInterface = caps.unsafe.unsafeAssumePure(ReplInterface(engine, options))
+        interface.start()
+        interface
+
+    Served(sessions, api, open)

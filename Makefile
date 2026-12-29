@@ -64,11 +64,6 @@ install: flame
 run: assembly
 	java -jar out/flame/launcher/assembly.dest/out.jar
 
-# Build and run the web front-end (serves the REPL on http://localhost:8080/).
-web:
-	./mill flame.web.assembly
-	java -jar out/flame/web/assembly.dest/out.jar
-
 # Compile and run the test suite with fume, which discovers the suite from the assembly named in
 # .pyrocosm/fume/config.tel (relative to this directory). Extra selection terms go in TESTS, e.g.
 # `make test TESTS='tag:repl'`. CI runs the same command (the shared workflow installs the fume
@@ -138,4 +133,4 @@ snapshot-prune:
 dev:
 	./mill -w flame.client.compile
 
-.PHONY: bench bench-long bench-help bench-output check xek-fetch tools snapshot snapshot-prune assembly release publishLocal run web test test-plain dev install
+.PHONY: bench bench-long bench-help bench-output check xek-fetch tools snapshot snapshot-prune assembly release publishLocal run test test-plain dev install

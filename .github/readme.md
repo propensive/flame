@@ -64,7 +64,8 @@ serve
 
 - **`core`** — the REPL engine. It drives the Scala 3 compiler to evaluate input, so it
   depends on `org.scala-lang:scala3-compiler_3` in addition to its Soundness components.
-- **`web`** — an alternative web front-end (`flame.web`), driving the same `core` engine.
+- **`web`** — the web front-end's parts (`flame.WebRepl`) and the REST API, driving the same `core`
+  engine; `client` serves them, as `flame serve`.
 - **`client`** — the interactive front-end library: `flame.Client.run` and its command dispatch.
   `flame listen <port>` runs a REPL server; bare `flame` (over a per-process UNIX socket) connects.
 - **`launcher`** — the invocation point, alone in its own module: just

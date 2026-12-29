@@ -56,7 +56,7 @@ import pyrocosm.TerminalFrontend
 // compiler driver), so Pyrocosm's tool descriptor is named explicitly: an explicit import beats
 // the wildcard. Its extension methods (`standard`, `version`, `repoFile`, …) are top-level in the
 // `pyrocosm` package, so each is imported by name where it is used.
-import pyrocosm.{Ports, Processes, Runtimes, Tool, ambient, operands, strays}
+import pyrocosm.{Ports, Processes, Runtimes, Tool, WebService, ambient, operands, strays}
 import socketBackends.javaBaseSockets
 import systems.javaBaseSystem
 import temporaryDirectories.systemTemporaryDirectory
@@ -137,6 +137,28 @@ private type Conversed = Exit | TerminalFailed.type | SessionFailed.type
 val statuses: List[Status] =
   List(SessionFailed, ServerUnreachable, TerminalFailed, AddressInUse, ServerFailed, SeveralServers)
 
+// The web REPL as the daemon serves it, as every tool's web front-end is served: by `flame
+// serve`, or when a `config.tel` in the cascade says `serve`, behind the machine's Pyrocosm hub
+// at `/flame/` on the hub's origin, unless a `port` gives it one of its own; and until `flame
+// serve stop`, or the daemon's end. Pyrocosm's `WebService` is the serving; what Flame gives it
+// is what a serving shares between its pages (`WebRepl.prepare`, once for each serving: the
+// sessions and the REST API, which answers what the front-end does not) and the opening of a
+// page for its reader. Declared before `Flame`, which takes it: a `val` after it would not yet
+// be made when `Flame` is, and Flame would have no web front-end to serve.
+val FlameWeb: Tool.Web =
+  WebService.prepared
+    ( setup    = prepareWeb,
+      fallback = (served: WebRepl.Served, request: Http.Request) => served.api(request) ):
+    (served: WebRepl.Served, audience: pyrocosm.Audience) =>
+      val interface: ReplInterface = served.open(audience)
+      WebService.Session(interface.interface, interface.handle)
+
+// What a serving of the web REPL shares, compiling against the classpath the daemon was
+// launched with (`serverClassloader`).
+private def prepareWeb(using Monitor, Probate): WebRepl.Served =
+  given Classloader = serverClassloader
+  WebRepl.prepare(FuelHelp.here, FuelHelp.pagesHere)
+
 // Flame as Pyrocosm's `Tool`: the name of the command and of its configuration directories
 // (`.pyrocosm/flame/config.tel` in a project, `~/.config/flame/config.tel` for the user), the prose
 // that opens its manpage, and the web front-end the daemon can keep serving. `Flame.standard` (in
@@ -149,31 +171,6 @@ val Flame: Tool =
         t"Scala 3 read-eval-print loop. It runs in the terminal against a per-project " +
         t"session server, or in a browser through its web front-end.",
       web   = FlameWeb )
-
-// The web REPL as the daemon serves it, at most once, when a `config.tel` in the cascade says
-// `serve` — behind the machine's Pyrocosm hub, at `/flame/` on the hub's origin (8090), unless a
-// `port` gives it one of its own: `serve` blocks in `serveHttp` until `stop` — from a later
-// `flame quit` invocation, on another thread — fulfils the promise it waits on. This is the same
-// server `flame serve` runs interactively (`httpServe`), minus the terminal and its Ctrl+C.
-object FlameWeb extends Tool.Web:
-  def port: Int = 0
-
-  // Where the REPL on `port` is found.
-  def address(port: Int): Text = Flame.address(port)
-
-  // The promise a running server waits on, so that `stop` can reach it from another invocation.
-  // A `Promise` holds no capability; vouched untracked so the field can be assigned from `serve`.
-  @caps.unsafe.untrackedCaptures
-  @volatile
-  private var quitting: Optional[Promise[Unit]] = Unset
-
-  def serve(port: Int)(using Monitor, Probate): Unit =
-    given Classloader = serverClassloader
-    val quit: Promise[Unit] = Promise()
-    quitting = quit
-    serveHttp(port, quit, address(port), FuelHelp.here, FuelHelp.pagesHere)
-
-  def stop(): Unit = quitting.let(_.offer(()))
 
 // One flag per `/set`/`/language` setting, so every setting is enabled by name —
 // `flame --experimental --captureChecking`. Derived from the single list in `Repl.settings`, so the

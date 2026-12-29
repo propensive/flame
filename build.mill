@@ -344,14 +344,13 @@ object flame extends Project:
       os.write.over(file, buildVersion() + "\n", createFolders = true)
       super.resources() ++ Seq(PathRef(Task.dest))
 
-  // An alternative, web-based front-end (`flame.web`): serves a page and forwards REPL input/output
-  // over a WebSocket, driving the same `core` engine as the CLI client. Published as
-  // `dev.propensive:flame-web`; still assembled directly by `make web`, hence `finalMainClass`.
+  // The web front-end's parts: what a serving of the web REPL shares between its pages, and
+  // the REST API beside them, driving the same `core` engine as the CLI client. Published as
+  // `dev.propensive:flame-web`. It has no entry point of its own: the client serves it, as
+  // every tool's web front-end is served (`flame serve`).
   object web extends Component(core), Publishing:
     def mvnDeps = Task:
       settings.webDeps(deps.soundness()) :+ mvn"dev.propensive:pyrocosm-web:${deps.pyrocosm()}"
-    def finalMainClass = "flame.web"
-    def prependShellScript = ""
 
   // The invocation point, ALONE in its own module (`src/launcher/flame_launcher.scala` — just the
   // `@main def repl = externalize(Client.run())`). It depends on `client`/`core`/`web` NOT as Mill

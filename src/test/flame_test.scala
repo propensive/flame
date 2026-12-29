@@ -3430,6 +3430,11 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert(_ == Nil)
 
+      test(m"Flame has a web front-end to serve, behind the hub unless it is given a port"):
+        Flame.web.let(_.port)
+
+      . assert(_ == 0)
+
       test(m"Flame declares the six statuses its commands end with"):
         statuses.map(_.code)
 
