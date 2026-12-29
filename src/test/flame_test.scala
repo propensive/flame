@@ -3245,7 +3245,7 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert(_ == ((0, 3, 7), (1, 2, 4), false, false))
 
-      // A `HistoryEntry` — the record the client appends to `.pyrocosm/flame/history` for each
+      // A `HistoryEntry` — the record the client appends to the project's history file for each
       // submitted prompt — round-trips through BinTEL (a bare `Text` will not encode at the top
       // level, so the line is wrapped in this struct).
       test(m"a HistoryEntry round-trips through BinTEL"):

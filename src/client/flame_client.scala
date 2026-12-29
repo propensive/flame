@@ -434,40 +434,7 @@ object Client uses parasite.threads, surveillance.Watcher:
           // meaning.
           case _ if replInvoked(arguments) =>
             val asked: Launch = launch(arguments)
-
-            // An option the REPL does not take, or an operand, of which it takes none, is a
-            // command line which is not understood, and a configuration file which is not TEL a
-            // configuration which is not valid: no session is started for either.
-            //
-            // `flame --basic` — a minimal, self-contained, in-process synchronous REPL (no socket
-            // server, no TUI). Checked before `--host`, so it never falls through to a
-            // remote/socket connection; it still honours the startup settings. `--join`/`--create`
-            // do not apply to its single in-process session, so they are simply ignored here.
-            if asked.mistaken then ambient(Flame.misuse(launchSynopsis, asked.strays))
-            else asked.unread match
-              case file: Text =>
-                ambient(unreadable(file))
-
-              case _ =>
-                if asked.basic then ambient(basicRepl(asked.settings))
-                else asked.intent match
-                  case SessionIntent.Invalid(bolt, message, filed) =>
-                    if filed then ambient(misconfigured(bolt, message))
-                    else ambient(sessionArgError(bolt, message))
-
-                  // The port matters only to a connection to another host, and one which is
-                  // not a port is refused there, in place of connecting to one nobody chose.
-                  case intent => asked.host match
-                    case host: Text => asked.port.number match
-                      case port: Int =>
-                        val settings: List[Text] = asked.settings
-                        ambient(connectRemote(host, port, intent, settings, asked.history, context))
-
-                      case _ =>
-                        ambient(Flame.misported(asked.port))
-
-                    case _ =>
-                      ambient(connectSocket(intent, asked.settings, asked.history, context))
+            ambient(begin(asked, context))
 
           // `flame listen [--port N | -p N]` — a REPL server bound to a TCP port (not a per-process
           // UNIX socket), so a `flame --host` client on another machine can reach its sessions.
@@ -478,12 +445,8 @@ object Client uses parasite.threads, surveillance.Watcher:
             val port: Tool.Ported = Flame.port(ui.ListenPort)
             val accepted: List[Flag | Setting] = List(ui.ListenPort.setting)
             val strays: List[Text] = rest.strays(accepted)
-
-            if !strays.nil || !rest.operands(accepted).nil
-            then ambient(Flame.misuse(t"flame listen [--port <port>]", strays))
-            else port.number match
-              case number: Int => ambient(serve(number))
-              case _           => ambient(Flame.misported(port))
+            val extra: Boolean = !rest.operands(accepted).nil
+            ambient(listen(port, strays, extra))
 
           // Internal: the per-process UNIX-socket REPL server that `connectSocket`/`launchServer`
           // spawns in the background (see `launchServer`). Not a user-facing command — `serve` now
@@ -492,9 +455,68 @@ object Client uses parasite.threads, surveillance.Watcher:
             ambient(serveSocket())
 
           // Any other first word is a subcommand Flame does not have: its usage, on standard
-          // error, as a command line which is not understood.
+          // error, as a command line which is not understood. It is `begin`'s to say, with no
+          // launch to begin, so that this arm, which is the one the help tree's probe of the
+          // root takes, has the statuses of the bare action for the manpage to list.
           case _ =>
-            ambient(Flame.usage(List(ui.Listen)))
+            ambient(begin(Unset, context))
+
+// How a launch of the terminal REPL ends: every status of the bare action, which is what the
+// EXIT STATUS section of the manpage lists for `flame` itself.
+private type Launched =
+  Conversed | Tool.UsageError.type | Tool.Misconfigured.type | ServerUnreachable.type |
+    SeveralServers.type
+
+// Begins what a command line which is the REPL's asks for (`launch`), or refuses it; with no
+// launch, the command line began with a word which is no subcommand, and Flame's usage is the
+// answer.
+//
+// An option the REPL does not take, or an operand, of which it takes none, is a command line
+// which is not understood, and a configuration file which is not TEL a configuration which is
+// not valid: no session is started for either. One body, and so one `ambient`, for every way a
+// launch can end: the statuses the manpage lists are those of the type it returns.
+private def begin(asked: Optional[Launch], context: ClientContext)
+  ( using Stdio, Monitor, Probate, Console, Environment, System, Resident )
+:   Launched =
+
+  asked.lay[Launched](Flame.usage(List(ui.Listen))): asked =>
+    if asked.mistaken then Flame.misuse(launchSynopsis, asked.strays)
+    else asked.unread.lay[Launched](start(asked, context))(unreadable(_))
+
+// `flame --basic` — a minimal, self-contained, in-process synchronous REPL (no socket server, no
+// TUI) — is checked before `--host`, so it never falls through to a remote/socket connection; it
+// still honours the startup settings. `--join`/`--create` do not apply to its single in-process
+// session, so they are simply ignored there. The port matters only to a connection to another
+// host, and one which is not a port is refused there, in place of connecting to one nobody chose.
+private def start(asked: Launch, context: ClientContext)
+  ( using Stdio, Monitor, Probate, Console, Environment, System, Resident )
+:   Launched =
+
+  if asked.basic then basicRepl(asked.settings) else asked.intent match
+    case SessionIntent.Invalid(bolt, message, filed) =>
+      if filed then misconfigured(bolt, message) else sessionArgError(bolt, message)
+
+    case intent => asked.host match
+      case host: Text => asked.port.number match
+        case port: Int =>
+          connectRemote(host, port, intent, asked.settings, asked.history, context)
+
+        case _ =>
+          Flame.misported(asked.port)
+
+      case _ =>
+        connectSocket(intent, asked.settings, asked.history, context)
+
+// `flame listen`: any option but the port, or an operand, is a command line which is not
+// understood, and so is a port which is not one.
+private def listen(port: Tool.Ported, strays: List[Text], extra: Boolean)
+  ( using Stdio, Monitor, Probate, System, Environment )
+:   Exit | Tool.UsageError.type | Tool.Misconfigured.type | AddressInUse.type | ServerFailed.type =
+
+  if !strays.nil || extra then Flame.misuse(t"flame listen [--port <port>]", strays)
+  else port.number match
+    case number: Int => serve(number)
+    case _           => Flame.misported(port)
 
 // Runs a REPL server on the given TCP port and blocks until interrupted.
 private def serve(portNumber: Int)(using Stdio, Monitor, Probate, System, Environment)

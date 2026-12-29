@@ -323,7 +323,7 @@ object Repl:
 
   // One persisted prompt-history entry: the exact submitted line. A struct (not a bare `Text`,
   // which BinTEL will not encode at the top level) so it frames cleanly; the client appends one
-  // such record per submission to `.pyrocosm/flame/history` and reads them back at startup.
+  // such record per submission to the project's history file and reads them back at startup.
   case class HistoryEntry(line: Text)
 
   // The wire types' codecs, anchored PURE and tactic-free. Anchoring (rather than deriving
