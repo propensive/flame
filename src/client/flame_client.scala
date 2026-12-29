@@ -33,7 +33,6 @@
 package flame
 
 import java.io as ji
-import java.lang as jl
 import java.net as jn
 
 import scala.caps
@@ -43,8 +42,6 @@ import scala.caps
 // is `profanity.Interrupt` as of Soundness 0.64 (`Signal` was its former name).
 import soundness.*
 import classloaders.threadContextClassloader
-import filesystemBackends.javaBaseFilesystem
-import filesystemOptions.deleteOnlyEmpty
 import internetAccess.online
 import interpreters.posixInterpreter
 import logging.silentLogging
@@ -54,7 +51,7 @@ import pyrocosm.{Block, Manner, TerminalFrontend, TerminalRenderer}
 // compiler driver), so Pyrocosm's tool descriptor is named explicitly: an explicit import beats
 // the wildcard. Its extension methods (`standard`, `version`, `repoFile`, …) are top-level in the
 // `pyrocosm` package, so each is imported by name where it is used.
-import pyrocosm.{Ports, Processes, Runtimes, Tool, WebService, ambient, operands, strays}
+import pyrocosm.{Attend, Ports, Runtimes, Tool, WebService, ambient, operands, strays}
 import socketBackends.javaBaseSockets
 import systems.javaBaseSystem
 import temporaryDirectories.systemTemporaryDirectory
@@ -124,6 +121,8 @@ object TerminalFailed extends Status(34, t"the terminal could not be initialised
 object AddressInUse extends Status(35, t"the port or the socket to serve on is already in use")
 object ServerFailed extends Status(36, t"the REPL server failed while it was serving")
 
+// Retired: no command ends with it since the sessions have been the daemon's, of which there is
+// one. It is kept, and not given to another meaning, as a status's number never is.
 object SeveralServers
 extends Status(37, t"several REPL servers are running, and the client cannot choose between them")
 
@@ -134,14 +133,72 @@ private type Conversed = Exit | TerminalFailed.type | SessionFailed.type
 val statuses: List[Status] =
   List(SessionFailed, ServerUnreachable, TerminalFailed, AddressInUse, ServerFailed, SeveralServers)
 
+// The sessions of this daemon: one set of them, which every front-end the daemon has is in. A
+// terminal REPL, `flame --basic`, a page of the web REPL and the REST API each reach the same
+// `Sessions`, so a session started in one is there to be joined from another, by its name, and
+// what a line defines in it is defined for them all.
+//
+// They are a service of the daemon's (`Tool.Service`), which it always runs, so that `flame
+// about` names it and `flame quit` stops it, closing every session and the compiler each keeps
+// open. It serves on no port: it is in this process that its front-ends reach it. The sessions
+// are made when they are first asked for, which may be before the daemon has started the
+// service, and compile against the classpath the daemon was launched with
+// (`serverClassloader`). A front-end which starts a session says how it is to print
+// (`Sessions#connection`); one the REST API starts prints plainly, as these do by default.
+//
+// Nobody waits on a `/quit` sent to these (`Sessions#awaitQuit`): it is a front-end's leave to
+// go, and the daemon's own `quit` which stops them.
+object FlameSessions extends Tool.Service:
+  def keyword: Text = t"sessions"
+  def portKeyword: Text = t"sessionsPort"
+  def port: Int = 0
+  override def always: Boolean = true
+
+  private val mutex: Mutex = Mutex()
+
+  @caps.unsafe.untrackedCaptures
+  private var held: Optional[Sessions[3.9]] = Unset
+
+  @caps.unsafe.untrackedCaptures
+  private var ending: Optional[Promise[Unit]] = Unset
+
+  // The sessions, made if this is the first they are asked for, or the first since they were
+  // stopped.
+  def sessions: Sessions[3.9] = mutex:
+    held.or:
+      given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
+      given Classloader = serverClassloader
+      val made: Sessions[3.9] = Sessions(Repl.Rendering.Exhibit(ansi = false), frontend = true)
+      held = made
+      made
+
+  // The names of the sessions there are, without making any.
+  def names: List[Text] = mutex(held).lay(Nil)(_.names)
+
+  // Holds the service for as long as the daemon runs it: until `stop`.
+  def serve(port: Int, settings: Text => Optional[Text])(using Monitor, Probate): Unit =
+    val stopped: Promise[Unit] = Promise()
+    mutex { ending = stopped }
+    stopped.attend()
+
+  // Closes every session, each of which retires its compiler, and lets `serve` return.
+  def stop(): Unit =
+    val closing: Optional[Sessions[3.9]] = mutex:
+      val last: Optional[Sessions[3.9]] = held
+      held = Unset
+      last
+
+    closing.let(_.close())
+    mutex(ending).let(_.offer(()))
+
 // The web REPL as the daemon serves it, as every tool's web front-end is served: by `flame
 // serve`, or when a `config.tel` in the cascade says `serve`, behind the machine's Pyrocosm hub
 // at `/flame/` on the hub's origin, unless a `port` gives it one of its own; and until `flame
 // serve stop`, or the daemon's end. Pyrocosm's `WebService` is the serving; what Flame gives it
 // is what a serving shares between its pages (`WebRepl.prepare`, once for each serving: the
-// sessions and the REST API, which answers what the front-end does not) and the opening of a
-// page for its reader. Declared before `Flame`, which takes it: a `val` after it would not yet
-// be made when `Flame` is, and Flame would have no web front-end to serve.
+// daemon's sessions, and the REST API over them, which answers what the front-end does not) and
+// the opening of a page for its reader. Declared before `Flame`, which takes it: a `val` after
+// it would not yet be made when `Flame` is, and Flame would have no web front-end to serve.
 val FlameWeb: Tool.Web =
   WebService.prepared
     ( setup    = prepareWeb,
@@ -150,24 +207,24 @@ val FlameWeb: Tool.Web =
       val interface: ReplInterface = served.open(audience)
       WebService.Session(interface.interface, interface.handle)
 
-// What a serving of the web REPL shares, compiling against the classpath the daemon was
-// launched with (`serverClassloader`).
+// What a serving of the web REPL shares: the daemon's sessions (`FlameSessions`).
 private def prepareWeb(using Monitor, Probate): WebRepl.Served =
-  given Classloader = serverClassloader
-  WebRepl.prepare(FuelHelp.here, FuelHelp.pagesHere)
+  WebRepl.prepare(FlameSessions.sessions, FuelHelp.here, FuelHelp.pagesHere)
 
 // Flame as Pyrocosm's `Tool`: the name of the command and of its configuration directories
 // (`.pyrocosm/flame/config.tel` in a project, `~/.config/flame/config.tel` for the user), the prose
-// that opens its manpage, and the web front-end the daemon can keep serving. `Flame.standard` (in
+// that opens its manpage, the web front-end the daemon can keep serving, and the sessions it
+// always holds. `Flame.standard` (in
 // `Client.run`) gives flame the subcommands every Pyrocosm tool shares — `about`, `install`, `quit`
 // and `--version` — ahead of flame's own dispatch. Capitalised because `flame` is the package.
 val Flame: Tool =
   Tool
     ( t"flame",
       prose = t"Flame is the REPL for the Soundness ecosystem: an interactive, live-highlighted " +
-        t"Scala 3 read-eval-print loop. It runs in the terminal against a per-project " +
-        t"session server, or in a browser through its web front-end.",
-      web   = FlameWeb )
+        t"Scala 3 read-eval-print loop. It runs in the terminal, or in a browser through " +
+        t"its web front-end, and a session is the same one in both.",
+      web      = FlameWeb,
+      services = List(FlameSessions) )
 
 // One flag per `/set`/`/language` setting, so every setting is enabled by name —
 // `flame --experimental --captureChecking`. Derived from the single list in `Repl.settings`, so the
@@ -276,35 +333,6 @@ def sessionIntent
           else if join.origin.ordinal < create.origin.ordinal then SessionIntent.Join(join.value)
           else SessionIntent.Create(create.value)
 
-// The names of every session on every live local REPL server: each per-process socket in the
-// socket directory is asked (with an empty `Session` request, which reports without switching —
-// and, since a connection's own session is created lazily, leaves no throwaway session behind) and
-// a socket that refuses is skipped. A short timeout keeps a wedged server from stalling the shell.
-private def liveSessionNames(): List[Text] =
-  def ask(path: Text): List[Text] =
-    connectDomain(Uds(path)): duplex =>
-      val request = SocketEngine.encode(Repl.Request.SessionList(0))
-      duplex.send(zephyrine.Stream(LengthPrefix.encode(request)))
-
-      safely:
-        val frames = duplex.source.chunks.frames[LengthPrefix]
-
-        // `@unchecked`: the compiler cannot see that `Iterator.Exhausted` is never `Data`.
-        (frames.next(): @unchecked) match
-          case frame: Data =>
-            Bintel.read[Repl.Reply](frame) match
-              case Repl.Reply.SessionList(_, names) => names
-              case _                                => Nil
-
-          case _ =>
-            Nil
-
-      . or(Nil)
-
-    . or(Nil)
-
-  socketPaths(socketDirectory).bind[List[Text], Text, List[Text]](ask).distinct
-
 // What a launch of the terminal REPL asks for: every flag and setting it takes, read once, with
 // the options it does not take (`strays`) and whether it was given an operand, which it has none
 // of (`extra`); either makes the command line one which is not understood. `unread` is a
@@ -340,10 +368,10 @@ private def replInvoked(arguments: List[Argument]): Boolean =
 // read from the INVOCATION's working directory and environment (each daemon client has its
 // own), never the daemon process's.
 //
-// `--join`'s operand completes to the names of the sessions on the live local servers, so
-// `flame --join <TAB>` (or `--join=<TAB>`) offers the sessions that can be joined. The suggestions
-// are gathered LAZILY, only when a completion lands on the operand; the `Discoverable` closes
-// over nothing tracked and probes the sockets itself.
+// `--join`'s operand completes to the names of the daemon's sessions, so `flame --join <TAB>`
+// (or `--join=<TAB>`) offers the sessions that can be joined. The suggestions are gathered
+// LAZILY, only when a completion lands on the operand; the `Discoverable` closes over nothing
+// tracked.
 //
 // `--version` and `--help` are accepted, since `Flame.standard` reads them where a flag leads the
 // line, as are the settings of the daemon's services; any other option is a stray.
@@ -351,7 +379,7 @@ private def launch(arguments: List[Argument])
   ( using cli: Cli, interpreter: Interpreter, environment: Environment, configurator: Configurator )
 :   Launch =
 
-  val sessions: Text is Discoverable = (_, _) => liveSessionNames().map(Suggestion(_))
+  val sessions: Text is Discoverable = (_, _) => FlameSessions.names.map(Suggestion(_))
   val directory: Text = cli.workingDirectory.directory()
   val workspace: Workspace.Config = Workspace.config(directory, sessions)
 
@@ -419,8 +447,8 @@ object Client uses parasite.threads, surveillance.Watcher:
             ( summon[Cli].workingDirectory.directory(), environmentPairs(summon[Cli].environment) )
 
         arguments match
-          // `flame`, and `flame -<flag>…` — the terminal REPL (which connects to, or starts, a
-          // background socket server), with whatever its configuration asks for: `--join NAME`
+          // `flame`, and `flame -<flag>…` — the terminal REPL, in the daemon's sessions
+          // (`FlameSessions`), with whatever its configuration asks for: `--join NAME`
           // joins a session, `--host HOST` (with optional `--port`) connects to a remote server
           // (`flame listen`), and the settings flags enable settings on startup. This case fires
           // only for a bare command line, or when the first token is a FLAG, which cannot be a
@@ -449,12 +477,6 @@ object Client uses parasite.threads, surveillance.Watcher:
             val extra: Boolean = !rest.operands(accepted).nil
             ambient(listen(port, strays, extra))
 
-          // Internal: the per-process UNIX-socket REPL server that `connectSocket`/`launchServer`
-          // spawns in the background (see `launchServer`). Not a user-facing command — `serve` now
-          // serves the web front-end — so it uses a distinct argument the launcher passes itself.
-          case Argument(t"serve-socket") :: Nil =>
-            ambient(serveSocket())
-
           // Any other first word is a subcommand Flame does not have: its usage, on standard
           // error, as a command line which is not understood. It is `begin`'s to say, with no
           // launch to begin, so that this arm, which is the one the help tree's probe of the
@@ -466,7 +488,7 @@ object Client uses parasite.threads, surveillance.Watcher:
 // EXIT STATUS section of the manpage lists for `flame` itself.
 private type Launched =
   Conversed | Tool.UsageError.type | Tool.Misconfigured.type | ServerUnreachable.type |
-    SeveralServers.type
+    Tool.Aborted.type
 
 // Begins what a command line which is the REPL's asks for (`launch`), or refuses it; with no
 // launch, the command line began with a word which is no subcommand, and Flame's usage is the
@@ -477,36 +499,38 @@ private type Launched =
 // not valid: no session is started for either. One body, and so one `ambient`, for every way a
 // launch can end: the statuses the manpage lists are those of the type it returns.
 private def begin(asked: Optional[Launch], context: ClientContext)
-  ( using Stdio, Monitor, Probate, Console, Environment, System, Resident )
+  ( using Cli, Stdio, Monitor, Probate, Console, Environment, System, Resident )
 :   Launched =
 
   asked.lay[Launched](Flame.usage(List(ui.Listen))): asked =>
     if asked.mistaken then Flame.misuse(launchSynopsis, asked.strays)
     else asked.unread.lay[Launched](start(asked, context))(unreadable(_))
 
-// `flame --basic` — a minimal, self-contained, in-process synchronous REPL (no socket server, no
-// TUI) — is checked before `--host`, so it never falls through to a remote/socket connection; it
-// still honours the startup settings. `--join`/`--create` do not apply to its single in-process
-// session, so they are simply ignored there. The port matters only to a connection to another
-// host, and one which is not a port is refused there, in place of connecting to one nobody chose.
+// A launch with a session to open, in the daemon's sessions or on another host's server. A
+// misuse of `--join` and `--create` is refused before anything is opened, whichever front-end
+// was asked for. `flame --basic`, the line-based REPL with no TUI, is checked before `--host`,
+// so it never falls through to a remote connection; the port matters only to a connection to
+// another host, and one which is not a port is refused there, in place of connecting to one
+// nobody chose.
 private def start(asked: Launch, context: ClientContext)
-  ( using Stdio, Monitor, Probate, Console, Environment, System, Resident )
+  ( using Cli, Stdio, Monitor, Probate, Console, Environment, System, Resident )
 :   Launched =
 
-  if asked.basic then basicRepl(asked.settings, asked.terse) else asked.intent match
+  asked.intent match
     case SessionIntent.Invalid(bolt, message, filed) =>
       if filed then misconfigured(bolt, message) else sessionArgError(bolt, message)
 
-    case intent => asked.host match
-      case host: Text => asked.port.number match
-        case port: Int =>
-          connectRemote(host, port, intent, asked.settings, asked.history, context)
+    case intent =>
+      if asked.basic then basicRepl(intent, asked.settings, asked.terse) else asked.host match
+        case host: Text => asked.port.number match
+          case port: Int =>
+            connectRemote(host, port, intent, asked.settings, asked.history, context)
+
+          case _ =>
+            Flame.misported(asked.port)
 
         case _ =>
-          Flame.misported(asked.port)
-
-      case _ =>
-        connectSocket(intent, asked.settings, asked.history, context)
+          converseLocal(intent, asked.settings, asked.history, context)
 
 // `flame listen`: any option but the port, or an operand, is a command line which is not
 // understood, and so is a port which is not one.
@@ -547,35 +571,110 @@ private def serve(portNumber: Int)(using Stdio, Monitor, Probate, System, Enviro
         service.stop()
         Exit.Ok
 
-// `flame --basic`: a minimal, self-contained, synchronous, line-based REPL — no socket server, no
+// `flame --basic`: a minimal, synchronous, line-based REPL in one of the daemon's sessions — no
 // line editor, no completion, no async. It reads one line at a time from the (daemon-forwarded)
 // stdin, accumulating lines while the buffer is still a syntactically-incomplete prefix (so a
 // multi-line definition can be entered — the `| ` continuation prompt), then evaluates each
-// complete submission in-process with `Repl.react` (which is inherently synchronous) and prints
+// complete submission with `Repl.react` (which is inherently synchronous) and prints
 // the reply's blocks, the same the terminal front-end shows below a line, as every tool prints a
 // report (`replied`). `--set`/`--language` startup settings are applied first; `/quit` (or Ctrl+D
 // / EOF) ends the session. `async` has no effect here (every submission runs synchronously), so
 // `/set async` is intercepted with a short notice.
-private def basicRepl(settings: List[Text], terse: Boolean)
-  ( using Stdio, Monitor, Probate, System, Resident, Environment )
-:   Exit =
-
-  given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
-  given Classloader = serverClassloader
+//
+// The session is one of the daemon's (`FlameSessions`), which the terminal and web REPLs are in
+// too: `--join` names one to join, and `--create` one to start, as for the terminal REPL, and
+// with neither it is a session of this invocation's own, which is closed when it ends. One
+// which cannot be opened as it was asked for is a failure, before any line is read.
+//
+// An interrupt (Ctrl+C, or the signal) ends the session too, as it ends any command: the line
+// which is running is asked to stop, no more input is waited for, and the status is that of a
+// command which was interrupted (`Tool.Aborted`, 130).
+private def basicRepl(intent: SessionIntent, settings: List[Text], terse: Boolean)
+  ( using Cli, Stdio, Monitor, Probate, System, Resident, Environment )
+:   Exit | Tool.Aborted.type | SessionFailed.type =
 
   // The developer switches are this invocation's (`Repl.Switches`), not the daemon's. What a
   // line prints keeps its escape sequences where the streams it is printed through take them,
   // which `ambient` has settled: not where the output is not a terminal, or `NO_COLOR` is set.
+  // Both are a session's which this invocation starts; one it joins is as its maker made it.
   val switches: Repl.Switches = Repl.Switches.of(summon[Environment])
   val rendering: Repl.Rendering = Repl.Rendering.Exhibit(summon[Stdio].termcap.ansi)
-  val repl: Repl[3.9] = Repl.make[3.9](Repl.Prelude.empty, rendering, switches)
-  repl.prime()
+  val sessions: Sessions[3.9] = FlameSessions.sessions
+
+  // This invocation's connection to the sessions, which nothing is pushed through: it is what
+  // counts the invocation as being on its session, and what closes the session when the
+  // invocation ends, if it was started for it and nobody else has joined.
+  val connection: sessions.Connection = sessions.connection(_ => (), rendering, switches)
+
+  // Why the session could not be opened as it was asked for, if it could not.
+  def refused(reply: Optional[Repl.Reply]): Optional[(fulminate.Bolt, Text)] = reply match
+    case Repl.Reply.Session(_, _, _, Repl.SessionOutcome.Missing) =>
+      (FlameBolts(FlameBolts.core, 2, 1), Repl.messages.noSession(intent.requestedName))
+
+    case Repl.Reply.Session(_, _, _, Repl.SessionOutcome.Exists) =>
+      (FlameBolts(FlameBolts.core, 2, 2), Repl.messages.sessionExists(intent.requestedName))
+
+    case _ =>
+      Unset
+
+  try
+    val refusal: Optional[(fulminate.Bolt, Text)] = intent match
+      case SessionIntent.Join(name)   => refused(connection.respond(Repl.Request.Join(0, name)))
+      case SessionIntent.Create(name) => refused(connection.respond(Repl.Request.Create(0, name)))
+      case _                          => Unset
+
+    refusal.let: (bolt: fulminate.Bolt, message: Text) =>
+      report(bolt)(message)
+      SessionFailed
+
+    . or:
+        val name: Text = connection.currentName
+
+        sessions.session(name).lay[Exit | Tool.Aborted.type | SessionFailed.type](SessionFailed):
+          (repl: Repl[3.9]) => basicLoop(repl, name, settings, terse)
+
+  finally connection.close()
+
+// The loop of `flame --basic`, in the session `repl`, whose name is `name`.
+private def basicLoop(repl: Repl[3.9], name: Text, settings: List[Text], terse: Boolean)
+  ( using Cli, Stdio, Monitor, Probate, System, Resident, Environment )
+:   Exit | Tool.Aborted.type =
 
   // A `BufferedReader` over the `Stdio`'s own input: turbulence reads bytes and characters, but
   // has no line-at-a-time reader, and this mode's whole input model is one line per prompt.
   val reader: ji.BufferedReader = ji.BufferedReader(ji.InputStreamReader(summon[Stdio].in, "UTF-8"))
   var id:     Int              = 0
   var buffer: Text             = t""
+
+  // The interrupt, watched for (`Attend.watch`). What it is told is done on the thread which
+  // delivers the signal, and is no more than saying so: to the line which is running, if one
+  // is, and to the wait for the next line of input, which the loop below is otherwise held in
+  // until the input ends. Vouched pure: the session and the wait both outlive the invocation's
+  // interest in the signal.
+  val waiting: Atomic.Ref[Optional[Promise[Unit]]] = Atomic.Ref.vacant[Promise[Unit]]
+
+  val interrupted: () -> Unit = caps.unsafe.unsafeAssumePure: () =>
+    repl.interrupt()
+    waiting().let(_.offer(()))
+
+  val watch: Attend.Watch = Attend.watch(interrupted)
+
+  // The next line of the input, or nothing: at its end, or because the interrupt came first,
+  // which the watch says. The line is read on a task of its own, since reading blocks until
+  // there is a line, and the interrupt could not otherwise end the wait.
+  def next(): Optional[Text] =
+    val settled: Promise[Unit] = Promise()
+    val line: Atomic.Ref[Optional[Text]] = Atomic.Ref.vacant[Text]
+    waiting() = settled
+
+    async:
+      line() = Optional(reader.readLine()).let(_.tt)
+      settled.offer(())
+
+    // An interrupt which came before the wait was there to be told of it.
+    if watch.interrupted then settled.offer(())
+    settled.attend()
+    line()
 
   // `Out.print` writes through a non-auto-flushing `PrintStream`, so flush after a prompt to be
   // sure it reaches the terminal before `readLine` blocks.
@@ -597,20 +696,18 @@ private def basicRepl(settings: List[Text], terse: Boolean)
   // which left `--basic` with no echo (Soundness #1648/#1651). A no-op for a pipe, and harmless
   // against a launcher too old to offer the control channel (it just stays in raw mode as before).
   summon[Resident].cooked:
-    // Apply the `--set`/`--language` startup settings, so each confirmation prints before the first
-    // prompt.
+    // Apply the `--set`/`--language` startup settings, so each confirmation prints before the
+    // first prompt.
     settings.each(submit)
-    Out.println(Repl.messages.session(t"basic"))
+    Out.println(Repl.messages.session(name))
 
     var running: Boolean = true
 
-    while running do
+    while running && !watch.interrupted do
       prompt(if buffer == t"" then t"> " else t"| ")
 
-      Optional(reader.readLine()) match
-        case line: String =>
-          val text: Text = line.tt
-
+      next() match
+        case text: Text =>
           if buffer == t"" && text.trim == t"/quit" then running = false
           else if buffer == t"" && text.trim == t"/set async" then
             Out.println(t"Async mode is not available in --basic")
@@ -629,13 +726,13 @@ private def basicRepl(settings: List[Text], terse: Boolean)
               buffer = t""
               submit(code)
 
-        // `readLine` answers `null` at EOF (Ctrl+D or a closed pipe): end the session on a fresh
-        // line.
+        // There is no line at the end of the input (Ctrl+D or a closed pipe), nor once the
+        // interrupt has come: end the session on a fresh line.
         case _ =>
           Out.println()
           running = false
 
-  Exit.Ok
+  watch.outcome[Exit | Tool.Aborted.type](Exit.Ok)
 
 // Prints a reply of the `--basic` mode: its blocks, as every tool prints a report
 // (`Tool#report`), which is richly, in Flame's colours, at a terminal, and plainly, a line for
@@ -669,102 +766,6 @@ private def replied(reply: Repl.Reply, manner: Manner)(using Stdio, Environment)
             block :: held
 
       report(last)
-
-// The directory holding per-process REPL sockets, and this process's socket file.
-// UNIX domain sockets are a Unix-only feature, so the directory follows
-// `$XDG_RUNTIME_DIR` (then `$TMPDIR`, then `/tmp`).
-private def envText(name: Text): Optional[Text] =
-  import environments.javaBaseEnvironment
-  safely(Environment(name))
-
-// `flame` is appended to the fallback as a name of a path, never as text: macOS's `$TMPDIR` ends
-// in a separator, and `…/T//flame` is not a path that decodes (an empty name where two separators
-// meet is refused), which every user of this directory would then fail on.
-private def socketDirectory: Text =
-  import environments.javaBaseEnvironment
-
-  Flame.runtimeDirectory.let(_.encode).or:
-    safely(envText(t"TMPDIR").or(t"/tmp").as[Path on Linux] / Name[Linux](t"flame"))
-    . let(_.encode)
-    . or(t"/tmp/flame")
-
-// Where a background server's output goes (see `launchServer`): `server.log` in the state
-// directory, beside the daemon's own log, or `Unset` if there is no state directory to write in.
-private def serverLog: Optional[Text] =
-  import environments.javaBaseEnvironment
-
-  Flame.stateDirectory.let: directory =>
-    safely(directory / Name[Linux](t"server.log")).let(_.encode)
-
-private def socketFile: Text = t"$socketDirectory/${ProcessHandle.current.nn.pid}.sock"
-
-// Runs a REPL server on a per-process UNIX domain socket (used when no port is
-// given) and blocks until quit, unlinking the socket file on the way out.
-private def serveSocket()(using Stdio, Monitor, Probate, System, Environment)
-:   Exit | AddressInUse.type | ServerFailed.type =
-
-  given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
-  given Classloader = serverClassloader
-
-  val socketPath: Text = socketFile
-
-  // Delete the socket on any exit (a clean stop, a crash, or a kill signal), so it
-  // never lingers as a stale file a later client has to clean up.
-  val removeSocket: Runnable = () =>
-    recover:
-      case _: Path.Error | _: Io.Error => ()
-
-    . protect:
-      socketPath.as[Path on Linux].wipe()
-      ()
-
-  jl.Runtime.getRuntime.nn.addShutdownHook(jl.Thread(removeSocket))
-
-  try
-    // Prepare the socket directory and clear any stale socket, ignoring filesystem errors (a
-    // failure here just surfaces as `serve` failing below). `create[Directory]` is not idempotent
-    // (it fails if the directory exists), unlike `Files.createDirectories`, so the directory (which
-    // persists across processes) is created only when absent.
-    recover:
-      case _: Path.Error | _: Io.Error => ()
-
-    . protect:
-      val directory = socketDirectory.as[Path on Linux]
-      if !directory.existent() then directory.create[Directory]()
-      socketPath.as[Path on Linux].wipe()
-
-    // The developer switches are those of the invocation which serves, which `launchServer` gave
-    // those of the client which asked for a server (`Repl.Switches`), not the daemon's.
-    val switches: Repl.Switches = Repl.Switches.of(summon[Environment])
-    val sessions = Sessions(Repl.Rendering.Exhibit(ansi = true), frontend = true, switches)
-
-    // A bind failure here means another server already holds this per-process socket path; it is
-    // reported like any other failure to serve.
-    recover:
-      case error: Bind.Error =>
-        report(FlameBolts(FlameBolts.client, 2, 3).carrying(error.bolt))
-          ( t"Could not serve on $socketPath: the socket is already in use" )
-
-        AddressInUse
-
-    . protect:
-        val service = sessions.serve(socketPath)
-        Out.println(t"Serving a REPL on $socketPath (Ctrl+C or /quit to stop)")
-        sessions.awaitQuit()
-        service.stop()
-
-        recover:
-          case _: Path.Error | _: Io.Error => ()
-
-        . protect:
-          socketPath.as[Path on Linux].wipe()
-
-        Exit.Ok
-  catch case error: Throwable =>
-    report(FlameBolts(FlameBolts.client, 2, 4).carrying(FlameBolts.of(error)))
-      ( t"Could not serve on $socketPath: ${error.toString.tt}" )
-
-    ServerFailed
 
 // Builds the classloader the REPL compiles against inside the Ethereal daemon.
 //
@@ -821,8 +822,7 @@ private def unreachableRemote(host: Text, portNumber: Int)(using Stdio): ServerU
 // or returns `Unset` if the connection is refused. `Connectable.tcpEndpoint` is honestly tracked
 // (`^{online, caps.any}`), and its `caps.any` cannot flow into the fresh capture variable the
 // `duplex` loan introduces. The loan confines the connection to `body`, so a pure connectable is
-// sound here: seal it for this call. (The domain-socket connectable carries no `caps.any`, so
-// `connectDomain` needs no such seal.) A connection refused raises `Socket.Error`.
+// sound here: seal it for this call. A connection refused raises `Socket.Error`.
 private def connect[result](endpoint: Endpoint[Tcp.Port])(body: Duplex => result)
 :   Optional[result] =
 
@@ -833,23 +833,6 @@ private def connect[result](endpoint: Endpoint[Tcp.Port])(body: Duplex => result
 
   . protect:
     try endpoint.duplex(body) catch case _: ji.IOException => Unset
-
-// As `connect`, but over a UNIX domain socket.
-private def connectDomain[result](socket: Uds)(body: Duplex => result): Optional[result] =
-  recover:
-    case _: Socket.Error => Unset
-
-  . protect:
-    try socket.duplex(body) catch case _: ji.IOException => Unset
-
-private def unreachableSocket(path: Text)(using Stdio): ServerUnreachable.type =
-  report(FlameBolts(FlameBolts.client, 4, 2))(t"Could not connect to $path")
-  ServerUnreachable
-
-private def failedToLaunch(using Stdio): ServerUnreachable.type =
-  val hint: Text = serverLog.lay(t"") { log => t" (see $log)" }
-  report(FlameBolts(FlameBolts.client, 4, 3))(t"Could not start a REPL server$hint")
-  ServerUnreachable
 
 // Reports a misuse of `--join`/`--create` (both at once, or a flag with no name) and fails, without
 // attempting any connection.
@@ -873,60 +856,6 @@ private def misconfigured(bolt: fulminate.Bolt, message: Text)(using Stdio)
   report(bolt)(message)
   Tool.Misconfigured
 
-// Starts a REPL server in the background — a detached `flame serve-socket` process on its
-// own per-process domain socket — waits for it to bind, and connects to it. Because
-// the server is a separate process it outlives this client, so the same session can
-// be reconnected to later by running `flame` again. Returns the live connection,
-// or `Unset` if no server became reachable in time.
-private def launchServer[result]()(using Stdio, System, Monitor, Environment)
-  ( body: Duplex => result )
-:   Optional[result] =
-
-  safely(System.properties.ethereal.script[Text]()).lay(Unset): executable =>
-    val before: List[Text] = socketPaths(socketDirectory)
-
-    // Detached, its streams appended to the server log (`Processes.detach`), or discarded for
-    // want of one: a forked child would inherit pipes that nobody drains, and a server writing to
-    // stdout would eventually block. The log is what says why a server failed to start.
-    //
-    // The server is started with this invocation's developer switches (`Repl.Switches`), each
-    // set as it is here, or to nothing: the child's environment is otherwise the daemon's, whose
-    // switches are those of whoever started the daemon.
-    val switches: List[(Text, Text)] = Repl.Switches.variables.map: name =>
-      (name, summon[Environment].variable(name).or(t""))
-
-    val started: Boolean =
-      Processes.detach(List(executable, t"serve-socket"), environment = switches, log = serverLog)
-
-    var result: Optional[result] = Unset
-    var waited: Int              = 0
-
-    // Poll for a new, connectable socket (the socket file appears once it binds), then
-    // run `body` over the first one that connects. A server that could not even be spawned
-    // will never bind one, so there is nothing to wait for.
-    while started && result.absent && waited < 10000 do
-      snooze(100*Milli(Second))
-      waited += 100
-
-      socketPaths(socketDirectory).each: candidate =>
-        if result.absent && !before.has(candidate) then
-          result = connectDomain(Uds(candidate))(body)
-
-    result
-
-// The full paths of the `.sock` files in the socket directory (an absent directory has no children,
-// so this is empty on the first run; an undecodable directory path yields nothing).
-private def socketPaths(directory: Text): List[Text] =
-  recover:
-    case _: Path.Error => Nil
-    case _: Io.Error   => Nil
-
-  . protect:
-    directory.as[Path on Linux].children.map(_.encode).filter(_.ends(t".sock")).to[List]
-
-// Connects to a per-process UNIX domain socket. With no server running, launches one
-// in the background and attaches to it (so `flame` alone is a self-contained REPL,
-// reconnectable later); with exactly one, connects to it; with several, lists them.
 // What this client reports to the server for the session's ambient contextual values (see
 // `ReplContext`): the invocation's working directory and its environment.
 private case class ClientContext(workingDirectory: Text, environment: List[Repl.Pair])
@@ -938,50 +867,31 @@ private def environmentPairs(environment: Environment): List[Repl.Pair] =
   environment.entries.lay(Nil): entries =>
     entries.to[List].map { (key, value) => Repl.Pair(key, value) }
 
-private def connectSocket
+// The terminal REPL in the daemon's sessions (`FlameSessions`): its engine is a connection to
+// them in this process, as a page's is, so a session it starts or joins is one a page, the REST
+// API and `flame --basic` can be in too. A session it starts prints in colour, and under this
+// invocation's developer switches (`Repl.Switches`), not the daemon's.
+private def converseLocal
   ( intent:  SessionIntent,
     initial: List[Text],
     history: Workspace.HistoryConfig,
     context: ClientContext )
   ( using Stdio, Monitor, Probate, Console, Environment, System )
-:   Conversed | ServerUnreachable.type | SeveralServers.type =
+:   Conversed =
 
-  // Probe every socket file: a connectable one is live; one that refuses (a crashed or
-  // killed server that never cleaned up) is a stale leftover, so delete it. Then attach
-  // to the lone live server, list several, or — when none survive — start a fresh one.
-  var live: List[Text] = Nil
+  val switches: Repl.Switches = Repl.Switches.of(summon[Environment])
+  val rendering: Repl.Rendering = Repl.Rendering.Exhibit(ansi = true)
 
-  socketPaths(socketDirectory).each: path =>
-    if connectDomain(Uds(path)) { _ => () }.absent then
-      recover:
-        case _: Path.Error | _: Io.Error => ()
+  val engine: LocalEngine =
+    caps.unsafe.unsafeAssumePure(LocalEngine(FlameSessions.sessions, rendering, switches))
 
-      . protect:
-        path.as[Path on Linux].wipe()
-    else
-      live = path :: live
-
-  live.reverse match
-    case Nil =>
-      Err.println(t"Starting a REPL server…")
-      launchServer()(converse(intent, initial, history, context)(_)).or(failedToLaunch)
-
-    case path :: Nil =>
-      connectDomain(Uds(path))(converse(intent, initial, history, context)(_))
-      . or(unreachableSocket(path))
-
-    case paths =>
-      report(FlameBolts(FlameBolts.client, 5))(t"Several REPL servers are running:")
-
-      paths.each: (path: Text) => Err.println(t"  $path")
-
-      Err.println(t"Stop all but one, or connect to a specific one with 'flame --host localhost'")
-      SeveralServers
+  // Nothing of the engine's needs starting, and nothing but the user ends the conversation.
+  converse(intent, initial, history, context)(engine)(_ => ())
 
 // Connects the terminal REPL to a flame server on another host over TCP (`flame --host HOST [--port
 // N]`, reaching a server started with `flame listen`), optionally joining a named session with
-// `-s`/`--session`. The transport differs from `connectSocket` (a TCP endpoint rather than a local
-// UNIX domain socket), but the conversation — the `converse`/`runRepl` loop — is identical, so a
+// `-s`/`--session`. The engine differs from `converseLocal`'s (a socket to the server rather
+// than a connection in this process), but the conversation (`converse`) is the same one, so a
 // remote session behaves exactly like a local one.
 private def connectRemote
   ( host:       Optional[Text],
@@ -1001,17 +911,35 @@ private def connectRemote
       . protect:
           val endpoint: Endpoint[Tcp.Port] = hostText.as[Hostname] on port
 
-          connect(endpoint)(converse(intent, initial, history, context)(_))
+          connect(endpoint)(conversing(intent, initial, history, context)(_))
           . or(unreachableRemote(hostText, portNumber))
 
+// The conversation with a server at the other end of `duplex`: its engine is the socket, whose
+// reader is started once the interface is there to be told, and which leaves the front-end when
+// the server closes the stream.
+private def conversing
+  ( intent:  SessionIntent,
+    initial: List[Text],
+    history: Workspace.HistoryConfig,
+    context: ClientContext )
+  ( duplex: Duplex )
+  ( using Stdio, Monitor, Probate, Console, Environment )
+:   Conversed =
+
+  val engine: SocketEngine = caps.unsafe.unsafeAssumePure(SocketEngine(duplex))
+  converse(intent, initial, history, context)(engine)(engine.start(_))
+
 // The terminal conversation: the REPL interface on Pyrocosm's inline terminal frontend, driven
-// by a socket engine. Ctrl+C/Ctrl+D leave the session; `/quit` stops the server first.
+// by `engine`, which `begin` starts, if it needs starting, with what leaves the front-end.
+// Ctrl+C/Ctrl+D leave the session; `/quit` stops the server first, where the engine is a socket
+// to one, and is no more than leaving in the daemon's own sessions.
 private def converse
   ( intent:        SessionIntent,
     initial:       List[Text],
     historyConfig: Workspace.HistoryConfig,
     context:       ClientContext )
-  ( duplex: Duplex )
+  ( engine: Engine )
+  ( begin: (() -> Unit) => Unit )
   ( using Stdio, Monitor, Probate, Console, Environment )
 :   Conversed =
 
@@ -1043,8 +971,6 @@ private def converse
       val frontend: TerminalFrontend =
         caps.unsafe.unsafeAssumePure(TerminalFrontend(Tui.Occupancy.Inline, FlameTheme))
 
-      val engine: SocketEngine = caps.unsafe.unsafeAssumePure(SocketEngine(duplex))
-
       val options: ReplInterface.Options =
         ReplInterface.Options
           ( session = intent match
@@ -1060,7 +986,7 @@ private def converse
             help = FuelHelp.of(context.workingDirectory) )
 
       val interface: ReplInterface = caps.unsafe.unsafeAssumePure(ReplInterface(engine, options))
-      engine.start: () => frontend.stop()
+      begin(() => frontend.stop())
       interface.start()
       frontend.run(interface.interface)(interface.handle)
       engine.close()

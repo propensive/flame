@@ -75,45 +75,7 @@ object Links:
       val pages: Map[Text, Text] = lookup(wanted)
       if wanted.all(pages.at(_).absent) then blocks else link(blocks, pages)
 
-  // `block` with `change` made to every token of code in it: the walk covers what a reply is
-  // made of — code, a paragraph, a group, a notice, a diagnostic, a table, a tree — and passes
-  // anything else through untouched.
-  private def walk(block: Block, change: Token => Token): Block =
-    def blocks(content: List[Block]): List[Block] = content.map(walk(_, change))
-    def inlines(content: List[Inline]): List[Inline] = content.map(inline)
-
-    def inline(inline: Inline): Inline = inline match
-      case Inline.Snippet(language, tokens) => Inline.Snippet(language, tokens.map(change))
-      case Inline.Phrase(content)           => Inline.Phrase(inlines(content))
-      case Inline.Toned(tone, content)      => Inline.Toned(tone, inlines(content))
-      case Inline.Strong(content)           => Inline.Strong(inlines(content))
-      case Inline.Emphasis(content)         => Inline.Emphasis(inlines(content))
-      case other                            => other
-
-    def recur(node: Block.TreeNode): Block.TreeNode =
-      node.copy(label = inlines(node.label), children = node.children.map(recur(_)))
-
-    block match
-      case code: Block.Code =>
-        code.copy(lines = code.lines.map: (line: Block.Line) =>
-          Block.Line(line.tokens.map(change)))
-
-      case Block.Paragraph(content)       => Block.Paragraph(inlines(content))
-      case Block.Group(content)           => Block.Group(blocks(content))
-      case Block.Notice(tone, title, content) => Block.Notice(tone, title, blocks(content))
-      case Block.Tree(roots)              => Block.Tree(roots.map(recur(_)))
-
-      case diagnostic: Block.Diagnostic =>
-        diagnostic.copy
-          ( message = blocks(diagnostic.message),
-            excerpt = blocks(diagnostic.excerpt),
-            detail  = blocks(diagnostic.detail) )
-
-      case Block.Table(columns, rows, caption) =>
-        val rows2 = rows.map: (row: Block.Row) =>
-          row.copy(cells = row.cells.map: (cell: Block.Cell) =>
-            Block.Cell(inlines(cell.content)))
-
-        Block.Table(columns, rows2, caption)
-
-      case other => other
+  // `block` with `change` made to every token of code in it, wherever in it they are
+  // (`Block#transform`): a name is a name whatever kind of block it is in, so none is passed
+  // over.
+  private def walk(block: Block, change: Token => Token): Block = block.transform(tokens = change)

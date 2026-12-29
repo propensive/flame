@@ -36,7 +36,6 @@ import anticipation.*
 import digression.*
 import pyrocosm.{Block, Inline, Token}
 import rudiments.*
-import vacuous.*
 
 // How the REPL's own names are shown. Each line is compiled into a wrapper object `rs$line$N`
 // (`Repl.Layout.Standard.objectName`), whose name must stay as it is — the compiler recognises
@@ -68,39 +67,17 @@ object Names:
   def rewrite(name: Text, method: Boolean = false): Text =
     wrapper(StackTrace.rewrite(wrapper(name).s, method))
 
-  // `wrapper` over every text of a block. The walk covers only what the bytecode and TASTy
-  // exhibitions produce — a group, a paragraph, a table, a tree, and the phrasing within them —
-  // and passes anything else through untouched.
-  def block(block: Block): Block = block match
-    case Block.Group(content)        => Block.Group(content.map(this.block))
-    case Block.Paragraph(content)    => Block.Paragraph(inlines(content))
-    case Block.Tree(roots)           => Block.Tree(roots.map(node))
-
-    case Block.Table(columns, rows, caption) =>
-      val columns2 = columns.map: (column: Block.Column) =>
-        column.copy(title = inlines(column.title))
-
-      val rows2 = rows.map: (row: Block.Row) =>
-        row.copy(cells = row.cells.map { (cell: Block.Cell) => Block.Cell(inlines(cell.content)) },
-                 note = inlines(row.note))
-
-      Block.Table(columns2, rows2, caption.let(inlines(_)))
-
-    case other                       => other
-
-  private def node(node: Block.TreeNode): Block.TreeNode =
-    node.copy(label = inlines(node.label), children = node.children.map(this.node))
-
-  private def inlines(content: List[Inline]): List[Inline] = content.map(inline)
+  // `wrapper` over every text of a block, and of every token of the code within its phrasing
+  // (`Block#transform`). The lines of a block of code are deliberately passed over: a line the
+  // user wrote is shown as it was written, and the bytecode and TASTy exhibitions, which this
+  // is for, set no code but in their phrasing.
+  def block(block: Block): Block = block.transform(inlines = inline)
 
   private def inline(inline: Inline): Inline = inline match
-    case Inline.Textual(text)          => Inline.Textual(wrapper(text))
-    case Inline.Toned(tone, content)   => Inline.Toned(tone, inlines(content))
-    case Inline.Strong(content)        => Inline.Strong(inlines(content))
-    case Inline.Emphasis(content)      => Inline.Emphasis(inlines(content))
+    case Inline.Textual(text) => Inline.Textual(wrapper(text))
 
     case Inline.Snippet(language, tokens) =>
       val tokens2 = tokens.map { (token: Token) => token.copy(text = wrapper(token.text)) }
       Inline.Snippet(language, tokens2)
 
-    case other                         => other
+    case other => other

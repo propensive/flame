@@ -41,11 +41,10 @@ import formatting.compactJsonFormatting
 import logging.silentLogging
 import probates.awaitProbate
 import systems.javaBaseSystem
-import temporaryDirectories.systemTemporaryDirectory
 
 // The web front-end for the Flame REPL: Pyrocosm's `WebFrontend` showing the same
-// `ReplInterface` the terminal shows, with a `LocalEngine` calling the in-process sessions in
-// place of the socket. Every keystroke reaches `ReplInterface` as an `Edited` event carrying
+// `ReplInterface` the terminal shows, with a `LocalEngine` calling the daemon's sessions, as
+// the terminal's does. Every keystroke reaches `ReplInterface` as an `Edited` event carrying
 // the browser's version of the text; it decorates the field at once with the fast lexer
 // (`Repl.tokenize`, no compiler) and the parser's verdict on whether the line is complete, and
 // Pyrocosm's script paints the browser's editor from that, rebased through whatever has been
@@ -139,10 +138,19 @@ object LocalEngine:
     val bolt: fulminate.Bolt = FlameBolts(FlameBolts.web, 1).carrying(FlameBolts.of(error))
     Repl.failed(id, bolt, error.toString.tt)
 
-// The web's engine: a connection to the in-process sessions, called directly. Replies to a
-// request go to its callback; what the connection pushes of its own accord (an asynchronous
-// submission's streamed output and eventual result) goes to the sink, as over the socket.
-class LocalEngine(sessions: Sessions[3.9])(using Monitor, System, Probate) extends Engine:
+// The engine of a front-end in the process which holds the sessions, a page's and a terminal's
+// alike: a connection to them, called directly. Replies to a request go to its callback; what
+// the connection pushes of its own accord (an asynchronous submission's streamed output and
+// eventual result) goes to the sink, as over a socket. A session the connection starts is made
+// as `rendering` and `switches` say (`Sessions#connection`), which are the sessions' own unless
+// the front-end gives its own: a terminal's output keeps its colour, and a page's does not.
+class LocalEngine
+  ( sessions:  Sessions[3.9],
+    rendering: Optional[Repl.Rendering] = Unset,
+    switches:  Optional[Repl.Switches]  = Unset )
+  ( using Monitor, System, Probate )
+extends Engine:
+
   private val nextId: Atomic.Int = Atomic(1)
 
   // The reply callbacks still awaited, by request id: a table written in place behind a lock of
@@ -153,7 +161,12 @@ class LocalEngine(sessions: Sessions[3.9])(using Monitor, System, Probate) exten
   @volatile private var sink: Repl.Reply -> Unit = _ => ()
 
   private val connection: sessions.Connection =
-    caps.unsafe.unsafeAssumePure(sessions.connection { (reply: Repl.Reply) => deliver(reply) })
+    val send: Repl.Reply => Unit = (reply: Repl.Reply) => deliver(reply)
+
+    caps.unsafe.unsafeAssumePure:
+      rendering.lay(sessions.connection(send)): (rendering: Repl.Rendering) =>
+        switches.lay(sessions.connection(send, rendering)): (switches: Repl.Switches) =>
+          sessions.connection(send, rendering, switches)
 
   private def deliver(reply: Repl.Reply): Unit = reply match
     case Repl.Reply.Output(_, _, _)     => sink(reply)
@@ -199,16 +212,18 @@ class LocalEngine(sessions: Sessions[3.9])(using Monitor, System, Probate) exten
     ()
 
   def pushed(sink: Repl.Reply => Unit): Unit = this.sink = caps.unsafe.unsafeAssumePure(sink)
-  // The page has gone: its connection leaves its session, which is closed if it was the
-  // page's own.
+  // The front-end has gone: its connection leaves its session, which is closed if it was the
+  // front-end's own.
   def close(): Unit = connection.close()
 
-// The JSON REST API: a plain request/response HTTP API over an INDEPENDENT plain-text session
-// registry, served alongside the browser UI. `POST /api/sessions` creates a session; `GET
-// /api/sessions` lists them; `POST /api/sessions/{name}/eval` runs the JSON body's `code` on that
-// session; `POST /api/sessions/{name}/complete` returns the tab-completion candidates at a cursor
-// `offset` in `code`. Routing is exact-string, so the `{name}` path segment is peeled off by
-// stripping the fixed prefix and suffix. Anything else is not the API's (`Unset`).
+// The JSON REST API: a plain request/response HTTP API over the daemon's sessions, the same a
+// page and a terminal are in, served alongside the browser UI. `POST /api/sessions` creates a
+// session, which lasts until the daemon stops, since the API holds no connection whose end
+// would close it; `GET /api/sessions` lists them; `POST /api/sessions/{name}/eval` runs the
+// JSON body's `code` on that session; `POST /api/sessions/{name}/complete` returns the
+// tab-completion candidates at a cursor `offset` in `code`. Routing is exact-string, so the
+// `{name}` path segment is peeled off by stripping the fixed prefix and suffix. Anything else
+// is not the API's (`Unset`).
 private def restApi
   ( apiSessions: Sessions[3.9], help: List[Text] -> Map[Text, Text] )
   ( request: Http.Request )
@@ -217,7 +232,7 @@ private def restApi
 
   request.target match
     case t"/api/sessions" if request.method == Http.Post =>
-      jsonResponse(Http.Ok, ApiSessionCreated(apiSessions.create()).in[Json].show)
+      jsonResponse(Http.Ok, ApiSessionCreated(apiSessions.create(lasting = true)).in[Json].show)
 
     case t"/api/sessions" if request.method == Http.Get =>
       jsonResponse(Http.Ok, ApiSessionsList(apiSessions.names).in[Json].show)
@@ -290,30 +305,22 @@ object WebRepl:
       api:      Http.Request -> Optional[Http.Response],
       open:     pyrocosm.Audience -> ReplInterface )
 
-  // Makes what a serving shares. The embedded engine's compile classpath comes from the
-  // `Classloader`, which is the caller's to choose, since it depends on how the process was
-  // launched. `help` gives Fuel's line about each of some names, and `pages` the page which
-  // documents each.
+  // Makes what a serving shares, over `sessions`: the daemon's, which its terminals are in
+  // too, so that a session is one whichever front-end shows it. Each page starts a fresh
+  // randomly-named session and may `/session`-switch to any other; the REST API names the
+  // session of each request. `help` gives Fuel's line about each of some names, and `pages`
+  // the page which documents each.
   def prepare
-    ( help:  List[Text] -> Map[Text, Text] = _ => Map(),
-      pages: List[Text] -> Map[Text, Text] = _ => Map() )
-    ( using Monitor, System, Probate, Classloader )
+    ( sessions: Sessions[3.9],
+      help:     List[Text] -> Map[Text, Text] = _ => Map(),
+      pages:    List[Text] -> Map[Text, Text] = _ => Map() )
+    ( using Monitor, System, Probate )
   :   Served =
 
-    given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
-
-    // Each page starts a fresh randomly-named session and may `/session`-switch to any other.
-    // Results are exhibited as blocks, without terminal colour.
-    val sessions = Sessions(Repl.Rendering.Exhibit(ansi = false), frontend = true)
-
-    // The REST API's sessions are an INDEPENDENT registry, so API session names and browser
-    // session names never collide (separate `Sessions`). Its results are the same blocks,
-    // which `apiResult` renders as plain text, so an API caller gets a `value` field it can
-    // use.
-    val apiSessions = Sessions(Repl.Rendering.Exhibit(ansi = false))
-
+    // The API's results are the same blocks, which `apiResult` renders as plain text, so an
+    // API caller gets a `value` field it can use.
     val api: Http.Request -> Optional[Http.Response] =
-      caps.unsafe.unsafeAssumePure(restApi(apiSessions, help)(_))
+      caps.unsafe.unsafeAssumePure(restApi(sessions, help)(_))
 
     // A page is opened for its reader, in whose language Flame's own words are said. It may
     // not stop the server, which is the daemon's to stop.
