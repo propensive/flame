@@ -596,44 +596,49 @@ private def basicRepl(settings: List[Text], terse: Boolean)
   // launcher otherwise raw-modes a terminal stdin to forward keypresses to an interactive TUI,
   // which left `--basic` with no echo (Soundness #1648/#1651). A no-op for a pipe, and harmless
   // against a launcher too old to offer the control channel (it just stays in raw mode as before).
-  summon[Resident].cooked:
-    // Apply the `--set`/`--language` startup settings, so each confirmation prints before the first
-    // prompt.
-    settings.each(submit)
-    Out.println(Repl.messages.session(t"basic"))
+  // The session is this invocation's alone, and the daemon outlives it: so it is let go when the
+  // invocation ends, however it ends, or its compiler's thread and the classes of its lines would
+  // be the daemon's to keep for the rest of its life.
+  try
+    summon[Resident].cooked:
+      // Apply the `--set`/`--language` startup settings, so each confirmation prints before the
+      // first prompt.
+      settings.each(submit)
+      Out.println(Repl.messages.session(t"basic"))
 
-    var running: Boolean = true
+      var running: Boolean = true
 
-    while running do
-      prompt(if buffer == t"" then t"> " else t"| ")
+      while running do
+        prompt(if buffer == t"" then t"> " else t"| ")
 
-      Optional(reader.readLine()) match
-        case line: String =>
-          val text: Text = line.tt
+        Optional(reader.readLine()) match
+          case line: String =>
+            val text: Text = line.tt
 
-          if buffer == t"" && text.trim == t"/quit" then running = false
-          else if buffer == t"" && text.trim == t"/set async" then
-            Out.println(t"Async mode is not available in --basic")
-          else
-            val code: Text = if buffer == t"" then text else t"$buffer\n$text"
+            if buffer == t"" && text.trim == t"/quit" then running = false
+            else if buffer == t"" && text.trim == t"/set async" then
+              Out.println(t"Async mode is not available in --basic")
+            else
+              val code: Text = if buffer == t"" then text else t"$buffer\n$text"
 
-            // A `/`-command (at the start of a submission) is a REPL command, not Scala, so it
-            // always submits — never run it through the Scala-incompleteness check (which would
-            // treat e.g. `/classpath` as an incomplete prefix). Otherwise keep accumulating while
-            // the code is an incomplete prefix; a complete line runs, and a malformed one also
-            // submits (surfacing its compiler error), matching the terminal front-end's Enter
-            // semantics.
-            val command: Boolean = buffer == t"" && text.starts(t"/")
+              // A `/`-command (at the start of a submission) is a REPL command, not Scala, so it
+              // always submits — never run it through the Scala-incompleteness check (which would
+              // treat e.g. `/classpath` as an incomplete prefix). Otherwise keep accumulating while
+              // the code is an incomplete prefix; a complete line runs, and a malformed one also
+              // submits (surfacing its compiler error), matching the terminal front-end's Enter
+              // semantics.
+              val command: Boolean = buffer == t"" && text.starts(t"/")
 
-            if !command && Repl.incomplete(code) then buffer = code else
-              buffer = t""
-              submit(code)
+              if !command && Repl.incomplete(code) then buffer = code else
+                buffer = t""
+                submit(code)
 
-        // `readLine` answers `null` at EOF (Ctrl+D or a closed pipe): end the session on a fresh
-        // line.
-        case _ =>
-          Out.println()
-          running = false
+          // `readLine` answers `null` at EOF (Ctrl+D or a closed pipe): end the session on a fresh
+          // line.
+          case _ =>
+            Out.println()
+            running = false
+  finally repl.dispose()
 
   Exit.Ok
 

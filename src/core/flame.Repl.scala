@@ -76,7 +76,9 @@ import prepositional.*
 // Named imports only: a wildcard would make `Text is Tel.Decodable` ambiguous with the anchor
 // above.
 import pyrocosm.Block
+import pyrocosm.CompilerSession
 import pyrocosm.Diversions
+import pyrocosm.ScalacOptions
 import rudiments.*
 import symbolism.*
 import proscenium.dysasymptotics.linearSize
@@ -1725,7 +1727,7 @@ class Repl[version <: Scalac.Versions]
 
   // The compiler is the one in Flame's own classloader, as it was before anthology could give it
   // a classloader of its own (Soundness 0.84.0): a warm session has a front end, which probes
-  // type in (see `Warm#inspect`), only when its compiler is shared, and a line's macros are found
+  // type in (see `typed`), only when its compiler is shared, and a line's macros are found
   // as they always were.
   private given loading: Scalac.Loading = Scalac.Loading.Shared
 
@@ -2257,25 +2259,18 @@ class Repl[version <: Scalac.Versions]
     val quiet: Scalac.Option[version] =
       Scalac.Option[version](t"-Wconf:msg=reserved for internal compiler use:s")
 
-    // Emit SEMANTIC diagnostics: the compiler wraps each type it interpolates into an error message
-    // with in-band markers carrying pickled TASTy, which `delicious` re-renders through stenography
-    // (see `SemanticRender`). Harmless when unused — a plain consumer reads the marker-stripped
-    // message.
-    val semantic: Scalac.Option[version] = Scalac.Option[version](Repl.semanticDiagnostics)
-
-    // The fork's opt-in behaviours that Soundness is compiled with (see the Soundness build's
-    // `settings.scalaOptions`), enabled for every line: user code is compiled against Soundness
-    // TASTy that assumes them — spreadable varargs, sealed given prefixes, capture-checking
-    // repairs — and `-Zdiagnostic-givens` is what surfaces Soundness's missing-given advice
+    // What every tool asks of the compiler, from Pyrocosm's one list of it (`ScalacOptions`).
+    // Its repairs are the fork's opt-in behaviours that Soundness is compiled with, enabled for
+    // every line: user code is compiled against Soundness TASTy that assumes them, and
+    // `-Zdiagnostic-givens` among them is what surfaces Soundness's missing-given advice
     // (frontier's `@internal.diagnostic` catch-all, `soundness.explainMissingContext`) as the
-    // message of a failed implicit search, in place of the compiler's own.
-    val fork: List[Scalac.Option[version]] =
-      List
-        ( t"-Zalias-captures", t"-Zdiagnostic-givens", t"-Zgiven-prefixes", t"-Zopaque-mutability",
-          t"-Zpure-iarrays", t"-Zretains-bounds", t"-Zretains-skolems", t"-Zspreadable-varargs",
-          t"-Zunboxed-pure-types", t"-Zunion-captures" )
-
-      . map(Scalac.Option[version](_))
+    // message of a failed implicit search, in place of the compiler's own. Its reporting is
+    // the bolt code of each notice, and SEMANTIC diagnostics: the compiler wraps each type it
+    // interpolates into an error message with in-band markers carrying pickled TASTy, which
+    // `delicious` re-renders through stenography (see `SemanticRender`). Harmless when unused:
+    // a plain consumer reads the marker-stripped message.
+    val house: List[Scalac.Option[version]] =
+      ScalacOptions.scalac(ScalacOptions.repairs + ScalacOptions.reporting)
 
     // A SEEDED session (one built from a `Repl[version] { ... }` block) compiles in experimental
     // mode throughout. Its seed object is a recompile of trees typed in the host's compilation,
@@ -2287,32 +2282,23 @@ class Repl[version <: Scalac.Versions]
       if prelude.seedTasty.nil || experimentalOn then Nil
       else List(Scalac.Option[version](t"-experimental"))
 
-    val extras: List[Scalac.Option[version]] = List(quiet, semantic) + fork + seeded + extra
+    val extras: List[Scalac.Option[version]] = List(quiet) + house + seeded + extra
     Scalac(scalac.options + extras)
 
   // A line that has been COMPILED but not necessarily run. `compile` returns this so `react` can
   // ── The warm compiler session ────────────────────────────────────────────────────────────────
-  // anthology's `Scalac.Session` (Soundness #1697) keeps ONE base context and ONE `Compiler` alive
-  // across compiles, so a line pays to type its own source instead of re-loading the whole
-  // classpath's symbol table every time — which is where the REPL's per-operation floor went. Two
-  // properties of that API shape what follows:
+  // A compiler kept open across compiles (Pyrocosm's `CompilerSession`, on a thread of its own
+  // named `flame-compiler`), so a line pays to type its own source instead of re-loading the
+  // whole classpath's symbol table every time, which is where the REPL's per-operation floor
+  // went. A successful compile is saved to `out`, which is on the run classpath, so class
+  // loading, macro visibility and `/bytecode`'s class-bytes read see exactly what they saw when
+  // each line was a separate, `-d`-directed cold compile.
   //
-  //   * `session` is a scoped LOAN: the handle is a fresh capability that cannot escape its block,
-  //     so the block has to stay open for as long as the session lives, rather than be re-entered
-  //     per line;
-  //   * dotc pins a context base to the thread of its first run, so every compile of one session
-  //     must happen on the SAME thread.
-  //
-  // So the block runs on a dedicated daemon thread which services a request queue: a caller hands
-  // over its sources and blocks until the reply arrives. Session output is a virtual directory,
-  // `save`d to `out` — which is on the run classpath — so class loading, macro visibility and
-  // `/bytecode`'s class-bytes read see exactly what they saw when each line was a separate,
-  // `-d`-directed cold compile.
-  //
-  // A session fixes its compiler arguments when the block is entered, so anything that changes them
+  // A session fixes its compiler arguments when it is opened, so anything that changes them
   // (`/set`, `/language`) or the classpath (`/classload`) RETIRES the session; the next compile
   // starts a fresh one. That costs one cold compile and loses nothing: every prior line is a
   // classfile on the classpath, not a retained symbol.
+  //
   // An escape hatch for A/B-ing the warm session against the old cold compiles: a developer
   // switch (`Repl.Switches`), which the invocation that started this session's server gave.
   private def coldCompiles: Boolean = switches.cold
@@ -2320,175 +2306,12 @@ class Repl[version <: Scalac.Versions]
   // An import as this session compiles it (`Repl.unadvised`), under its own switches.
   private def unadvised(statement: Text): Text = Repl.unadvised(statement, switches.eagerAdvice)
 
-  private object Warm:
-    // 64MB: dotc's typer/erasure recursion is deep, and the compile thread is a singleton, so the
-    // reservation costs nothing per submission.
-    val stackSize: Long = 64L*1024*1024
+  // The stack of every thread of Flame's own which compiles or runs a line, as deep as the
+  // compiler's own thread's (`CompilerSession.stack`): dotc's typer and erasure recurse deeply.
+  private val stackSize: Long = CompilerSession.stack.long
 
-    // How often a caller waiting on the session thread re-checks that it is still alive.
-    val pollInterval: Long = 100L
-
-    // Stands in for a cause when the session thread is gone but left no trace of why.
-    class DeadSession() extends Exception("the compiler session ended")
-
-    // How many times `close` offers the session thread its `Retire`, each for `pollInterval`.
-    val retireAttempts: Int = 100
-
-    // A compile request and the single-use channel its result comes back on. `Retire` ends the
-    // session block (and the thread with it). Each channel holds its one answer, so the session
-    // thread hands it over without waiting: a caller that has gone (one that died waiting) must
-    // not leave the session thread blocked on a rendezvous nobody will keep.
-    enum Request:
-      case Compile
-        ( sources: Map[Text, Text], reply: juc.BlockingQueue[(Compiler.Result, List[Notice])] )
-      // Something to run on the session thread with the session's front end (see `inspect`);
-      // `done` is told when it has run, whether or not it threw.
-      case Probe(run: Scalac.Session.Frontend -> Unit, done: juc.BlockingQueue[java.lang.Boolean])
-      case Retire
-
-  private class Warm(setup: Scalac.Setup[version, Toolchain.Universe.Classfile])(using System):
-    private val requests: juc.SynchronousQueue[Warm.Request] = juc.SynchronousQueue()
-
-    // The session handle is confined to `serve`, so the thread is started with a plain `Runnable`
-    // (laundered pure: it captures only this `Warm`, whose state is the queue). The stack size is
-    // given explicitly and generously: typing a line against the whole `soundness-all` classpath
-    // recurses deeply enough to overflow a default thread stack (the main thread's is the process
-    // stack — far larger — which is why the cold, caller-thread compiles never hit this).
-
-    // The stack trace of whatever killed the session thread, if anything did — see `compile`.
-    @volatile
-    @scala.caps.unsafe.untrackedCaptures
-    private var failure: Optional[StackTrace] = Unset
-
-    // Compiles `sources` on the session thread and waits for the result. The `Process` never leaves
-    // that thread — only the result and the notices, which are plain data.
-    //
-    // Hand-off and collection both poll rather than block outright: if the session thread has died
-    // (its block threw where no compile could catch it), a plain `put`/`take` on the rendezvous
-    // queue would wait for a partner that will never come, hanging the REPL. Instead each wait ends
-    // as soon as the thread is gone, and the line reports the death as a compiler crash — which the
-    // caller already knows how to render, and which retires the session so the next line opens a
-    // fresh one.
-    def compile(sources: Map[Text, Text]): (Compiler.Result, List[Notice]) =
-      val reply: juc.BlockingQueue[(Compiler.Result, List[Notice])] = juc.ArrayBlockingQueue(1)
-      val request = Warm.Request.Compile(sources, reply)
-
-      def crashed: (Compiler.Result, List[Notice]) =
-        (Compiler.Result.Crash(failure.or(StackTrace(Warm.DeadSession()))), Nil)
-
-      var handed: Boolean = false
-
-      while !handed && thread.isAlive do
-        handed = requests.offer(request, Warm.pollInterval, juc.TimeUnit.MILLISECONDS)
-
-      if !handed then crashed else
-        var result: Optional[(Compiler.Result, List[Notice])] = Unset
-
-        while result.absent && thread.isAlive do
-          result = Optional(reply.poll(Warm.pollInterval, juc.TimeUnit.MILLISECONDS))
-
-        // One last look: the thread may have replied and exited between the two checks.
-        result.or(Optional(reply.poll(0, juc.TimeUnit.MILLISECONDS)).or(crashed))
-
-    // Runs `probe` on the session thread with typechecked highlighting that types IN the
-    // session (harlequin's `sessionScala`): against everything the session has compiled, and
-    // without loading the classpath's symbol table again, as highlighting on its own does for
-    // every snippet. `Unset` if the session thread is gone, or the probe threw. The result is
-    // plain data; nothing of the session leaves its thread.
-    def inspect[result](probe: Highlight ?=> result): Optional[result] =
-      val found: Repl.Cell[Optional[result]] = Repl.Cell(Unset)
-      val done: juc.BlockingQueue[java.lang.Boolean] = juc.ArrayBlockingQueue(1)
-
-      val run: Scalac.Session.Frontend -> Unit = caps.unsafe.unsafeAssumePure: frontend =>
-        given Scalac.Session.Frontend = frontend
-        found.value = probe(using highlighting.sessionScala)
-
-      val request = Warm.Request.Probe(run, done)
-      var handed: Boolean = false
-
-      while !handed && thread.isAlive do
-        handed = requests.offer(request, Warm.pollInterval, juc.TimeUnit.MILLISECONDS)
-
-      if handed then
-        var finished: Boolean = false
-
-        while !finished && thread.isAlive do
-          finished = done.poll(Warm.pollInterval, juc.TimeUnit.MILLISECONDS) != null
-
-      found.value
-
-    // `true` when the session thread took the request within `pollInterval`.
-    def retire(): Boolean =
-      requests.offer(Warm.Request.Retire, Warm.pollInterval, juc.TimeUnit.MILLISECONDS)
-
-    // Set once a compile has crashed, or a probe has died of an `Error`: the compiler's context
-    // may be left half-updated by either, so the session answers that request and then ends, and
-    // the next line opens a fresh one. Set before the answer is handed over, so whoever receives
-    // it already sees the session as gone.
-    @volatile
-    @scala.caps.unsafe.untrackedCaptures
-    private var spent: Boolean = false
-
-    def alive: Boolean = thread.isAlive && !spent
-
-    private val thread: Thread =
-      val runnable: Runnable = caps.unsafe.unsafeAssumePure: () => serve()
-      val created = Thread(null, runnable, "flame-compiler", Warm.stackSize)
-      created.setDaemon(true)
-      created.start()
-      created
-
-    private def serve(): Unit =
-      try session()
-      catch case error: Throwable => failure = StackTrace(error)
-
-    private def session(): Unit = mute[Compiler.Event]:
-      import strategies.throwUnsafely
-
-      // The session thread is nobody's child: it is a daemon of this `Repl`, outliving any one
-      // submission's supervisor, so its (synchronous) compiles run under an orphan monitor rather
-      // than the caller's — which would tie the warm session's lifetime to one request. The monitor
-      // is laundered pure at this boundary: as a capability it would otherwise be tracked into the
-      // capture set of every method that reaches the session (the same seal `Sessions.vouchPure`
-      // applies for the socket server).
-      given monitor: Monitor = caps.unsafe.unsafeAssumePure(parasite.unsupervised.orphanMonitor)
-
-      setup.session:
-        var running: Boolean = true
-
-        while running do requests.take().nn match
-          case Warm.Request.Retire => running = false
-
-          case Warm.Request.Probe(run, done) =>
-            try run(compilation.frontend) catch
-              case _: Exception => ()
-
-              case _: Throwable =>
-                spent = true
-                running = false
-
-            done.offer(java.lang.Boolean.TRUE)
-
-          case Warm.Request.Compile(sources, reply) =>
-            val result: (Compiler.Result, List[Notice]) =
-              try
-                val process = compilation.compile(sources)
-                val outcome = process.complete()
-                // Only a successful compile has classfiles worth materializing; a failed one leaves
-                // the output directory untouched, exactly as the cold compile did.
-                if outcome == Compiler.Result.Success then process.save(out)
-                (outcome, process.notices)
-              catch case error: Throwable => (Compiler.Result.Crash(error.stackTrace), Nil)
-
-            result(0) match
-              case Compiler.Result.Crash(_) =>
-                spent = true
-                running = false
-
-              case _ =>
-                ()
-
-            reply.offer(result)
+  // How often a caller waiting on a thread of Flame's own checks again that it is still alive.
+  private val pollInterval: Long = 100L
 
   // The scope inspector (see `ScopeInspector`) and the key — line index, compiler arguments and
   // classpath — it was opened with; as with the warm session, a change to any retires it.
@@ -2549,23 +2372,23 @@ class Repl[version <: Scalac.Versions]
       found
 
   // The live warm session, and the compiler arguments and classpath it was opened with — a change
-  // to either retires it (see `Warm`).
+  // to either retires it.
   @scala.caps.unsafe.untrackedCaptures
-  private var warm: Optional[Warm] = Unset
+  private var warm: Optional[CompilerSession] = Unset
 
   @scala.caps.unsafe.untrackedCaptures
   private var warmKey: Optional[Text] = Unset
 
   // The warm session for the effective compiler arguments and classpath, opened (or re-opened)
   // if either has changed since it was; `Unset` under `FLAME_COLD`. Called under `mutex`.
-  private def warmSession()(using System): Optional[Warm] =
+  private def warmSession()(using System): Optional[CompilerSession] =
     if coldCompiles then Unset else
       val scalac: Scalac[version, Toolchain.Universe.Classfile] = effectiveScalac
       val path: LocalClasspath = classpath
       val key: Text = t"${scalac.commandLineArguments.join(t" ")} ${path()}"
 
-      def open(): Warm =
-        val fresh = Warm(scalac.on(path))
+      def open(): CompilerSession =
+        val fresh = CompilerSession(scalac, path, name = t"flame-compiler")
         warm = fresh
         warmKey = key
         fresh
@@ -2573,9 +2396,10 @@ class Repl[version <: Scalac.Versions]
       // Reuse the open session only when its key still matches; otherwise retire it and open a
       // fresh one. Phrased over the `Optional` rather than around it, so the session is a value we
       // hold rather than one we have to prove is there.
+      // One which has ended of itself (a crash, or a compiler out of runs) is retired too, for
+      // its thread, which only that ends.
       warm.lay(open()): existing =>
-        if !existing.alive then open()
-        else if warmKey.lay(true)(_ != key) then
+        if !existing.alive || warmKey.lay(true)(_ != key) then
           existing.retire()
           open()
         else
@@ -2585,17 +2409,27 @@ class Repl[version <: Scalac.Versions]
   // answers whether it took the session with it.
   private[flame] def sabotage()(using System): Boolean = mutex:
     warmSession().lay(false): session =>
-      session.inspect[Unit](throw jl.Error("sabotage"))
+      session.probe[Unit] { _ => throw jl.Error("sabotage") }
       !session.alive
 
+  // For the tests: the warm session as it is now, if there is one, opened or not.
+  private[flame] def compiler: Optional[CompilerSession] = warm
+
   // Runs `probe` — a result-type, signature or completion probe — with typechecked highlighting:
-  // in the warm session (see `Warm#inspect`), or, when there is none or it failed there, with a
-  // compiler of the probe's own, as every probe once had. Called under `mutex`.
+  // in the warm session, on its thread and with its front end (harlequin's `sessionScala`, which
+  // types against everything the session has compiled, without loading the classpath's symbol
+  // table again), or, when there is none or it failed there, with a compiler of the probe's
+  // own, as every probe once had. The result is plain data. Called under `mutex`.
   private def typed[result](probe: Highlight ?=> result)(using System): result =
     def cold: result = probe(using highlighting.typecheckedScala(using scalac, classpath))
 
     if switches.coldProbes then cold
-    else warmSession().lay(cold): session => session.inspect(probe).or(cold)
+    else warmSession().lay(cold): session =>
+      val found: Optional[result] = session.probe: frontend =>
+        given Scalac.Session.Frontend = frontend
+        probe(using highlighting.sessionScala)
+
+      found.or(cold)
 
   // Compiles `sources` through the warm session, opening (or re-opening) it if the effective
   // compiler arguments or classpath have changed since it was opened. Called under `mutex`, which
@@ -2603,7 +2437,7 @@ class Repl[version <: Scalac.Versions]
   private def warmCompile(sources: Map[Text, Text])(using System, Monitor, Probate)
   :   (Compiler.Result, List[Notice]) =
 
-    val opened: Optional[Warm] = warmSession()
+    val opened: Optional[CompilerSession] = warmSession()
 
     def cold: (Compiler.Result, List[Notice]) =
       import strategies.throwUnsafely
@@ -2611,34 +2445,28 @@ class Repl[version <: Scalac.Versions]
       (process.complete(), process.notices)
 
     opened.lay(cold): session =>
-      val result = session.compile(sources)
+      val compiled: CompilerSession.Compiled = session.compile(sources, out)
 
       // A session that died takes its key with it, so the next line opens a fresh one rather than
-      // handing every subsequent compile to a corpse.
+      // handing every subsequent compile to a corpse; and it is retired, which ends its thread.
       if !session.alive then
+        session.retire()
         warm = Unset
         warmKey = Unset
 
-      result
+      (compiled.result, compiled.notices)
 
   // Releases everything this `Repl` holds beyond its own fields: the warm session's thread and the
   // scope inspector's, each of which keeps a whole compiler reachable for as long as it runs (so a
   // `Repl` that is merely dropped is never collected), and the values its lines filed in
   // `ReplBridge` and `ReplContext`. Taken under `mutex`, so no compile is in flight on the session
-  // thread, which is therefore waiting for its next request and takes the `Retire` promptly. The
-  // `Repl` stays usable: a later line opens a fresh session, as after a `/set`. A session thread
-  // that has not taken the `Retire` within `Warm.retireAttempts` offers is stuck in work of its
-  // own, and is abandoned — it is a daemon — rather than waited on forever.
+  // thread, which ends once it is retired. The `Repl` stays usable: a later line opens a fresh
+  // session, as after a `/set`.
   def close(): Unit =
     interrupt()
 
     mutex:
-      warm.let: session =>
-        def retire(attempts: Int): Unit =
-          if attempts > 0 && session.alive && !session.retire() then retire(attempts - 1)
-
-        retire(Warm.retireAttempts)
-
+      warm.let(_.retire())
       warm = Unset
       warmKey = Unset
 
@@ -2733,7 +2561,7 @@ class Repl[version <: Scalac.Versions]
   // session types its lines on it.
   private def launchPrimer(cold: Boolean)(using System, Probate): Unit =
     val runnable: Runnable = caps.unsafe.unsafeAssumePure: () => runPrimer(cold)
-    val created = Thread(null, runnable, "flame-primer", Warm.stackSize)
+    val created = Thread(null, runnable, "flame-primer", stackSize)
     created.setDaemon(true)
     created.setPriority(Thread.MIN_PRIORITY)
     primer = created
@@ -2745,7 +2573,7 @@ class Repl[version <: Scalac.Versions]
     if done >= Repl.primingTotal then primeListeners = Nil
 
   private def runPrimer(cold: Boolean)(using System, Probate): Unit = mute[Compiler.Event]:
-    // An orphan monitor, for the reason the warm session has one (see `Warm#session`).
+    // An orphan monitor, for the reason the warm session has one (see `CompilerSession`).
     given monitor: Monitor = caps.unsafe.unsafeAssumePure(parasite.unsupervised.orphanMonitor)
 
     try
@@ -2850,7 +2678,7 @@ class Repl[version <: Scalac.Versions]
       val runnable: Runnable = caps.unsafe.unsafeAssumePure: () =>
         try found.value = body() catch case error: Throwable => thrown.value = error
 
-      val created = Thread(null, runnable, "flame-line", Warm.stackSize)
+      val created = Thread(null, runnable, "flame-line", stackSize)
       created.setDaemon(true)
 
       val started: Boolean = synchronized:
@@ -2865,7 +2693,7 @@ class Repl[version <: Scalac.Versions]
         // Whoever is waiting may be interrupted in turn (its task cancelled): the line is then
         // asked to stop, and waited on as before.
         while created.isAlive && !expired do
-          try created.join(Warm.pollInterval) catch case _: InterruptedException => interrupt()
+          try created.join(pollInterval) catch case _: InterruptedException => interrupt()
 
         if created.isAlive then
           created.setPriority(Thread.MIN_PRIORITY)
@@ -3004,7 +2832,7 @@ class Repl[version <: Scalac.Versions]
         val result: Optional[List[Notice]] = try await() catch case _: Throwable => Unset
         safely(sink(result))
 
-      val created = Thread(null, runnable, "flame-advised", Warm.stackSize)
+      val created = Thread(null, runnable, "flame-advised", stackSize)
       created.setDaemon(true)
       created.start()
 
@@ -3042,7 +2870,7 @@ class Repl[version <: Scalac.Versions]
 
       safely(sink(found))
 
-    val created = Thread(null, runnable, "flame-advice", Warm.stackSize)
+    val created = Thread(null, runnable, "flame-advice", stackSize)
     created.setDaemon(true)
     created.start()
     created
@@ -4022,7 +3850,7 @@ class Repl[version <: Scalac.Versions]
           val highlighter = highlighting.typecheckedScala(using scalac, path)
           highlighted.value = safely(Repl.highlight(code)(using highlighter))
 
-        val created = Thread(null, runnable, "flame-highlight", Warm.stackSize)
+        val created = Thread(null, runnable, "flame-highlight", stackSize)
         created.setDaemon(true)
         created.start()
         created

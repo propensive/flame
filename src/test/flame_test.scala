@@ -1843,9 +1843,12 @@ object Tests extends Suite(m"Flame Tests"):
             (rejected.status, rejected.value, rejected.diagnostics),
             (threw.status, threw.diagnostics.contains(t"RuntimeException: boom")) )
 
+      // The diagnostic has the compiler's bolt code for it, between its severity and its message.
       . assert: (ran, rejected, threw) =>
           ran == (t"ran", t"2", t"2", t"Int", t"") &&
-            rejected == (t"error", t"", t"error: Found:    \"hello\" Required: Int") &&
+            rejected(0) == t"error" && rejected(1) == t"" &&
+            rejected(2).starts(t"error: ↯/p.") &&
+            rejected(2).ends(t" Found:    \"hello\" Required: Int") &&
             threw == (t"error", true)
 
       test(m"a rejection's diagnostics are diagnostics of failure"):
@@ -2913,6 +2916,51 @@ object Tests extends Suite(m"Flame Tests"):
           (before, sessions.names.size)
 
       . assert(_ == (1, 0))
+
+      // The compiler a session keeps open has a thread of its own, which only retiring it
+      // ends: so a session which ends retires its compiler, and so does a `Repl` let go.
+      test(m"a session which ends retires its compiler"):
+        isolated:
+          val sessions = Opened(Sessions())
+          val connection = sessions.connection(_ => ())
+          connection.respond(Repl.Request.Submit(1, t"1 + 1"))
+
+          val compiler: Optional[pyrocosm.CompilerSession] =
+            sessions.session(connection.currentName).let(_.compiler)
+
+          val before: Optional[Boolean] = compiler.let(_.alive)
+          connection.close()
+          (before, compiler.let(_.alive))
+
+      . assert(_ == (true, false))
+
+      test(m"closing every session retires the compiler of each"):
+        isolated:
+          val sessions = Opened(Sessions())
+          val connection = sessions.connection(_ => ())
+          connection.respond(Repl.Request.Create(1, t"kept"))
+          connection.respond(Repl.Request.Submit(2, t"1 + 1"))
+
+          val compiler: Optional[pyrocosm.CompilerSession] =
+            sessions.session(t"kept").let(_.compiler)
+
+          val before: Optional[Boolean] = compiler.let(_.alive)
+          sessions.close()
+          (before, compiler.let(_.alive))
+
+      . assert(_ == (true, false))
+
+      test(m"a compiler session which has died is retired, and its replacement is alive"):
+        isolated:
+          val repl = Opened(Repl())
+          repl.react(1, t"val kept = 20")
+          val first: Optional[pyrocosm.CompilerSession] = repl.compiler
+          repl.sabotage()
+          repl.react(2, t"kept + 1")
+          val second: Optional[pyrocosm.CompilerSession] = repl.compiler
+          (first.let(_.alive), first.let(_.retire()), second.let(_.alive))
+
+      . assert(_ == (false, false, true))
 
       test(m"a session started under a chosen name outlives the connection that started it"):
         isolated:
