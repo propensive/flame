@@ -701,7 +701,7 @@ private def serverLog: Optional[Text] =
   Flame.stateDirectory.let: directory =>
     safely(directory / Name[Linux](t"server.log")).let(_.encode)
 
-private def socketFile: Text = t"$socketDirectory/${ProcessHandle.current.nn.pid}.sock"
+private def socketFile: Text = t"$socketDirectory/${pyrocosm.Platform.pid}.sock"
 
 // Runs a REPL server on a per-process UNIX domain socket (used when no port is
 // given) and blocks until quit, unlinking the socket file on the way out.

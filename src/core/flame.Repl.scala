@@ -78,6 +78,7 @@ import prepositional.*
 import pyrocosm.Block
 import pyrocosm.CompilerSession
 import pyrocosm.Diversions
+import pyrocosm.Filing
 import pyrocosm.ScalacOptions
 import rudiments.*
 import symbolism.*
@@ -1628,24 +1629,6 @@ object Repl:
       "\\b(given|implicit|type|opaque|inline|transparent|export)\\b"
     . nn
 
-  // Deletes the directory at `path` and everything in it, if it is there; what cannot be deleted
-  // is left.
-  def discard(path: Text): Unit =
-    def recur(file: java.io.File): Unit =
-      val children: scala.Array[java.io.File | Null] | Null = file.listFiles
-
-      if children != null then
-        var index: Int = 0
-
-        while index < children.length do
-          val child: java.io.File | Null = children(index)
-          if child != null then recur(child)
-          index += 1
-
-      file.delete()
-
-    try recur(java.io.File(path.s)) catch case _: Throwable => ()
-
   def unreflected(code: Text): Boolean = unreflectedWords.matcher(code.s).nn.find()
 
   def advised(statement: Text): Text = statement.sub(unadvisedSelector, t"")
@@ -1692,7 +1675,7 @@ object Repl:
 
   // Claimed by the first session to prime: the scratch session's work is the JVM's, not a
   // session's, so it is done once.
-  private val jvmPrimed: juc.atomic.AtomicBoolean = juc.atomic.AtomicBoolean(false)
+  private val jvmPrimed: Atomic.Bool = Atomic(false)
 
   def make[version <: Scalac.Versions]
     ( prelude:  Repl.Prelude,
@@ -1740,8 +1723,8 @@ class Repl[version <: Scalac.Versions]
   // ticket, and one that is no longer the latest when its turn comes answers with nothing (the
   // front-ends discard a stale reply by generation anyway), so a burst costs one compile; and a
   // completion stands aside while a submission is pending, so a line never waits on a probe.
-  private val completionTickets: juc.atomic.AtomicLong = juc.atomic.AtomicLong(0)
-  private val pendingSubmissions: juc.atomic.AtomicInteger = juc.atomic.AtomicInteger(0)
+  private val completionTickets: Atomic.Long = Atomic(0L)
+  private val pendingSubmissions: Atomic.Int = Atomic(0)
 
   // Caches the full member list for each `expr.` base completed on the current line, so the
   // live suggestion and Tab completion filter it instead of recompiling per keystroke. The
@@ -2475,7 +2458,7 @@ class Repl[version <: Scalac.Versions]
       inspector = Unset
       inspectorKey = Unset
 
-    primeEpoch.incrementAndGet()
+    primeEpoch.since(_ + 1)
     primeable = false
     scopeCache = Unset
     reifierCache = Unset
@@ -2490,7 +2473,7 @@ class Repl[version <: Scalac.Versions]
   // every class it made in the temporary directory for as long as the machine is up.
   def dispose(): Unit =
     close()
-    Repl.discard(out.encode)
+    Filing.wipe(out)
 
   // ── Priming ──────────────────────────────────────────────────────────────────────────────────
   // A session's first line is far slower than its later ones: nothing of the compiler is loaded
@@ -2512,7 +2495,7 @@ class Repl[version <: Scalac.Versions]
   // `onProgress` is told `(done, total)` as the work proceeds, and `done == total` when it is over
   // — which, once the JVM is warm, is a moment after it began.
   private val primeLock: Mutex = Mutex()
-  private val primeEpoch: juc.atomic.AtomicInteger = juc.atomic.AtomicInteger(0)
+  private val primeEpoch: Atomic.Int = Atomic(0)
 
   @scala.caps.unsafe.untrackedCaptures
   private var primer: Optional[Thread] = Unset
@@ -2549,7 +2532,7 @@ class Repl[version <: Scalac.Versions]
         primeDone = 0
         primeListeners = List(caps.unsafe.unsafeAssumePure(onProgress))
         safely(onProgress(0, Repl.primingTotal))
-        launchPrimer(Repl.jvmPrimed.compareAndSet(false, true))
+        launchPrimer(Repl.jvmPrimed.replace(false, true))
 
   // Primes the session's own part again, after a change that retired its compiler. Silent: no
   // listener outlives the priming it asked for.
@@ -2589,7 +2572,7 @@ class Repl[version <: Scalac.Versions]
         try
           Repl.primingLines.each: (line, share) =>
             // A line of the user's own goes first: the two would only compete for the machine.
-            while pendingSubmissions.get > 0 do jl.Thread.sleep(10)
+            while pendingSubmissions() > 0 do jl.Thread.sleep(10)
             safely(scratch.react(0, line))
             done += share
             progress(done)
@@ -2617,13 +2600,13 @@ class Repl[version <: Scalac.Versions]
   // semantic imports. Neither is begun once a line is pending (which will do the same itself) or
   // the session has been closed.
   private def primeSession()(using Monitor, System, Probate): Unit logs Compiler.Event =
-    val epoch: Int = primeEpoch.get
-    def wanted: Boolean = primeEpoch.get == epoch && pendingSubmissions.get == 0
+    val epoch: Int = primeEpoch()
+    def wanted: Boolean = primeEpoch() == epoch && pendingSubmissions() == 0
 
     // The `/set` that asked for this is itself a submission, pending for a moment yet.
     var patience: Int = 40
 
-    while pendingSubmissions.get > 0 && patience > 0 do
+    while pendingSubmissions() > 0 && patience > 0 do
       jl.Thread.sleep(5)
       patience -= 1
 
@@ -2856,7 +2839,7 @@ class Repl[version <: Scalac.Versions]
         process.complete()
         process.notices
       finally
-        Repl.discard(scratch.encode)
+        Filing.wipe(scratch)
 
   // Runs `advice` on a thread with the compile thread's stack, handing what it found to `sink`:
   // the advised notices if the compile reported an error, as it should, and `Unset` otherwise.
@@ -2942,8 +2925,8 @@ class Repl[version <: Scalac.Versions]
 
         Built.Deferred: () =>
           // Capture whatever the user's code prints to stdout. Scala's `println` writes to
-          // `scala.Console.out` (a thread-local, set by `withOut`), while Java code writes to the
-          // process-global `System.out` (routed to this thread by `Diversions.threaded`). Both
+          // `scala.Console.out` (a thread-local), while Java code writes to the process-global
+          // `System.out`; `Diversions.threaded` routes both, for this thread. Both
           // land in `captured`, which also TEES to `onOutput`: on each flush (an auto-flushing
           // `PrintStream` flushes after every write/`println`) the newly-captured bytes are decoded
           // and handed to the sink, so async mode can stream stdout as it appears. The full text is
@@ -3012,8 +2995,7 @@ class Repl[version <: Scalac.Versions]
                 case Repl.Rendering.Exhibit(true)  => termcapDefinitions.xterm256Termcap
 
               ReplStdio.withTermcap(termcap):
-                Diversions.threaded(out, err):
-                  scala.Console.withOut(out)(scala.Console.withErr(err)(loader.on(t"$name$$")))
+                Diversions.threaded(out, err)(loader.on(t"$name$$"))
 
               Outcome.Ran(notices, rendered, output)
             catch
@@ -3682,7 +3664,7 @@ class Repl[version <: Scalac.Versions]
   def completionsAt(code: Text, offset: Int)(using Monitor, System, Probate)
   :   List[Repl.CompletionItem] logs Compiler.Event =
 
-    val ticket: Long = completionTickets.incrementAndGet()
+    val ticket: Long = completionTickets.since(_ + 1L)
 
     completionItems(code, offset, ticket).map: (item: Repl.CompletionItem) =>
       if item.kind == t"keyword" then item.copy(name = t"${item.name} ") else item
@@ -3690,8 +3672,8 @@ class Repl[version <: Scalac.Versions]
   // A completion's turn at the compiler (see `completionTickets`): it waits while a submission
   // is pending, then compiles under `mutex` unless a later completion has superseded it.
   private def probe(ticket: Long)(block: => List[Repl.CompletionItem]): List[Repl.CompletionItem] =
-    def stale: Boolean = completionTickets.get != ticket
-    while pendingSubmissions.get > 0 && !stale do jl.Thread.sleep(10)
+    def stale: Boolean = completionTickets() != ticket
+    while pendingSubmissions() > 0 && !stale do jl.Thread.sleep(10)
     if stale then Nil else mutex(if stale then Nil else block)
 
   private def completionItems(code: Text, offset: Int, ticket: Long)(using Monitor, System, Probate)
@@ -3881,7 +3863,7 @@ class Repl[version <: Scalac.Versions]
       try
         safely:
           val built: Built^{onOutput} =
-            pendingSubmissions.incrementAndGet()
+            pendingSubmissions.since(_ + 1)
 
             try
               mutex:
@@ -3896,7 +3878,7 @@ class Repl[version <: Scalac.Versions]
                   seekAdvice = false
                   interruptible = false
                   pendingAdvice = Unset
-            finally pendingSubmissions.decrementAndGet()
+            finally pendingSubmissions.since(_ - 1)
 
           built match
             case Built.Complete(result) => result

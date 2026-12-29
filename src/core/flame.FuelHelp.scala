@@ -37,7 +37,7 @@ import scala.collection.concurrent.TrieMap
 import soundness.*
 
 import environments.javaBaseEnvironment
-import pyrocosm.Shares
+import pyrocosm.{Filing, Shares}
 
 // Fuel's documentation of a project, read here for completions: each documented entity's
 // address (`gossamer.Text#length`) and its one-line `info`, which Fuel publishes as a share
@@ -91,7 +91,10 @@ object FuelHelp:
 
   // The lookup for the directory this process runs in, for a front-end which serves no one
   // invocation.
-  def here: List[Text] -> Map[Text, Text] = of(java.lang.System.getProperty("user.dir").nn.tt)
+  def here: List[Text] -> Map[Text, Text] = of(directory)
+
+  // The directory this process runs in.
+  private def directory: Text = pyrocosm.Platform.property(t"user.dir").or(t".")
 
   // ── Pages ───────────────────────────────────────────────────────────────────────────────
   // Fuel publishes a second share beside the index, `pages`, with a `page` for every entity it
@@ -116,7 +119,8 @@ object FuelHelp:
     found.lay(Map())(Map(_*))
 
   // Whether the process which announced the site is still running: one which was killed
-  // leaves its announcement behind.
+  // leaves its announcement behind. `ProcessHandle` is the JDK's: neither Soundness nor
+  // Pyrocosm can ask whether a process which is not this one's child is alive.
   private def running(pid: Text): Boolean =
     safely(pid.s.toLong).lay(false): (pid: Long) =>
       val handle: java.util.Optional[ProcessHandle] = ProcessHandle.of(pid).nn
@@ -125,7 +129,7 @@ object FuelHelp:
   // The root of Fuel's site, if Fuel is serving it: the announcement is withdrawn by deleting
   // its file, which a reader that has it mapped would not see, so the file is asked for first.
   def root(file: Path on Linux, reader: Shares.Reader): Optional[Text] =
-    if !java.nio.file.Files.exists(java.nio.file.Path.of(file.encode.s)) then Unset else
+    if !Filing.exists(file) then Unset else
       val read: Optional[Optional[(Text, Text)]] =
         reader.read:
           ratel.root.text(t"address").let: (address: Text) =>
@@ -160,4 +164,4 @@ object FuelHelp:
           Map(located*)
 
   def pagesHere: List[Text] -> Map[Text, Text] =
-    pages(java.lang.System.getProperty("user.dir").nn.tt)
+    pages(directory)

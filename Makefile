@@ -119,6 +119,10 @@ check:
 tools:
 	./etc/shared tools.sh
 
+# Install every library pinned in etc/refs, transitively, from GitHub Releases, as CI does.
+sync-deps:
+	./etc/shared sync-deps.sh
+
 # Publish HEAD's libraries as a snapshot — a `snapshot-<hex>` pre-release named by the filtered
 # tree of the commit, at version `<next version>-<hex>` — for a dependent repository to pin in
 # its etc/refs before the next release. `LOCAL=1` stages and installs without publishing.
@@ -133,4 +137,4 @@ snapshot-prune:
 dev:
 	./mill -w flame.client.compile
 
-.PHONY: bench bench-long bench-help bench-output check xek-fetch tools snapshot snapshot-prune assembly release publishLocal run test test-plain dev install
+.PHONY: bench bench-long bench-help bench-output check xek-fetch tools sync-deps snapshot snapshot-prune assembly release publishLocal run test test-plain dev install
