@@ -3,14 +3,14 @@ tel 1.0
 # Flame's configuration for flame, so that `flame` started anywhere in this repository opens a
 # REPL with the project already on its classpath, and needs no arguments.
 #
-# A RELATIVE classpath entry resolves against the project root — the directory holding
-# `.pyrocosm` — not the invocation directory, so this works from any subdirectory. (fume's own
-# config resolves relative entries against the invocation directory instead; the two tools
-# differ here.) The jar is the one `make test` builds, `./mill flame.test.assembly`: the widest
-# classpath the project has, its own classes and its dependencies together. Before it has been
-# built the REPL simply starts without it.
+# A RELATIVE classpath entry in this file resolves against the project root — the directory
+# holding `.pyrocosm` — not the invocation directory, so this works from any subdirectory, as it
+# does in every Pyrocosm tool's file. The jar is the one `make test` builds, `./mill
+# flame.test.assembly`: the widest classpath the project has, its own classes and its
+# dependencies together. Before it has been built the REPL simply starts without it.
 classpath out/flame/test/assembly.dest/out.jar
 
-# The presence of this directory is what opts the project into persistent prompt history, kept
-# in `.pyrocosm/flame/history` (gitignored). This raises the limit from the default of 100.
+# How many lines of prompt history to keep for this project, in place of the default of 100. The
+# history itself is kept outside the repository, in Flame's state for the project
+# (`$XDG_STATE_HOME/flame/<project>/history`).
 history 1000

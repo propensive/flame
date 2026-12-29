@@ -1562,18 +1562,44 @@ object Repl:
   // Excluded rather than shadowed: Scala 3 does not hold shadowing against an implicit.
   private val unadvisedSelector: Text = t"explainMissingContext as _, "
 
-  // An escape hatch for A/B-ing against the advice in every compile, as it used to be (`make
-  // bench`). The DAEMON's own environment, as for `FLAME_COLD`.
-  private lazy val eagerAdvice: Boolean =
-    import environments.javaBaseEnvironment
-    safely(Environment(t"FLAME_EAGER_ADVICE")).present
+  // The developer switches: escape hatches for A/B-ing one way of working against another (`make
+  // bench`), each an environment variable which is set, and not empty. `cold` (`FLAME_COLD`)
+  // compiles each line with a compiler of its own, as every line once was, in place of the warm
+  // session; `coldProbes` (`FLAME_COLD_PROBES`) does the same for the probes typed in the warm
+  // session; `eagerAdvice` (`FLAME_EAGER_ADVICE`) seeks the missing-given advice in every
+  // compile, as it used to be; and `unprimed` (`FLAME_NOPRIME`, or `FLAME_COLD`) leaves a session
+  // unprimed.
+  //
+  // They are read from the environment of the INVOCATION which starts a server (`Switches.of`),
+  // and are that server's sessions' from then on: the daemon's own environment is that of whoever
+  // happened to start it, and says nothing of what this command was asked. A REPL nobody gave
+  // any (a benchmark's, one embedded in a program, the web front-end's) takes the process's own,
+  // which for the first two is the invocation's.
+  case class Switches
+    ( cold:        Boolean = false,
+      coldProbes:  Boolean = false,
+      eagerAdvice: Boolean = false,
+      unprimed:    Boolean = false )
 
-  // An escape hatch for A/B-ing the probes typed in the warm session against a compiler apiece.
-  private lazy val coldProbes: Boolean =
-    import environments.javaBaseEnvironment
-    safely(Environment(t"FLAME_COLD_PROBES")).present
+  object Switches:
+    // The variables, for a client to hand on to the server it starts.
+    val variables: List[Text] =
+      List(t"FLAME_COLD", t"FLAME_COLD_PROBES", t"FLAME_EAGER_ADVICE", t"FLAME_NOPRIME")
 
-  def unadvised(statement: Text): Text =
+    def of(environment: Environment): Switches =
+      def on(name: Text): Boolean = environment.variable(name).let(_ != t"").or(false)
+
+      Switches
+        ( cold        = on(t"FLAME_COLD"),
+          coldProbes  = on(t"FLAME_COLD_PROBES"),
+          eagerAdvice = on(t"FLAME_EAGER_ADVICE"),
+          unprimed    = on(t"FLAME_NOPRIME") || on(t"FLAME_COLD") )
+
+    lazy val process: Switches =
+      import environments.javaBaseEnvironment
+      of(summon[Environment])
+
+  def unadvised(statement: Text, eagerAdvice: Boolean = Switches.process.eagerAdvice): Text =
     val clause: Text = statement.trim.chomp(t"import ").trim.chomp(t"_root_.")
     val wildcard: Boolean = clause == t"soundness.*" || clause == t"soundness._"
 
@@ -1662,18 +1688,14 @@ object Repl:
   // session's, so it is done once.
   private val jvmPrimed: juc.atomic.AtomicBoolean = juc.atomic.AtomicBoolean(false)
 
-  // An escape hatch for A/B-ing a primed session against an unprimed one (`make bench`). The
-  // DAEMON's own environment, as for `FLAME_COLD`.
-  private lazy val primingDisabled: Boolean =
-    import environments.javaBaseEnvironment
-    safely(Environment(t"FLAME_NOPRIME")).present || safely(Environment(t"FLAME_COLD")).present
-
   def make[version <: Scalac.Versions]
-    ( prelude: Repl.Prelude, render: Repl.Rendering = Repl.Rendering.Inspect )
+    ( prelude:  Repl.Prelude,
+      render:   Repl.Rendering = Repl.Rendering.Inspect,
+      switches: Repl.Switches  = Repl.Switches.process )
     ( using Scalac[version, Toolchain.Universe.Classfile], Classloader, TemporaryDirectory )
   :   Repl[version] =
 
-    new Repl[version](prelude = prelude, render = render)
+    new Repl[version](prelude = prelude, render = render, switches = switches)
 
   inline def apply[version <: Scalac.Versions](inline body: Unit = ())
     ( using scalac:      Scalac[version, Toolchain.Universe.Classfile],
@@ -1684,9 +1706,10 @@ object Repl:
     ${ReplMacro.bound[version]('body, 'scalac, 'classloader, 'temporary)}
 
 class Repl[version <: Scalac.Versions]
-  ( layout:  Repl.Layout    = Repl.Layout.Standard(),
-    prelude: Repl.Prelude   = Repl.Prelude.empty,
-    render:  Repl.Rendering = Repl.Rendering.Inspect )
+  ( layout:   Repl.Layout    = Repl.Layout.Standard(),
+    prelude:  Repl.Prelude   = Repl.Prelude.empty,
+    render:   Repl.Rendering = Repl.Rendering.Inspect,
+    switches: Repl.Switches  = Repl.Switches.process )
   ( using scalac:      Scalac[version, Toolchain.Universe.Classfile],
           classloader: Classloader,
           temporary:   TemporaryDirectory ):
@@ -2308,12 +2331,12 @@ class Repl[version <: Scalac.Versions]
   // (`/set`, `/language`) or the classpath (`/classload`) RETIRES the session; the next compile
   // starts a fresh one. That costs one cold compile and loses nothing: every prior line is a
   // classfile on the classpath, not a retained symbol.
-  // An escape hatch for A/B-ing the warm session against the old cold compiles.
-  // The DAEMON's own environment, not the client's: this is a developer switch on the process that
-  // runs the compiles, so it is read from the JVM directly rather than through `ReplContext`.
-  private lazy val coldCompiles: Boolean =
-    import environments.javaBaseEnvironment
-    safely(Environment(t"FLAME_COLD")).present
+  // An escape hatch for A/B-ing the warm session against the old cold compiles: a developer
+  // switch (`Repl.Switches`), which the invocation that started this session's server gave.
+  private def coldCompiles: Boolean = switches.cold
+
+  // An import as this session compiles it (`Repl.unadvised`), under its own switches.
+  private def unadvised(statement: Text): Text = Repl.unadvised(statement, switches.eagerAdvice)
 
   private object Warm:
     // 64MB: dotc's typer/erasure recursion is deep, and the compile thread is a singleton, so the
@@ -2589,7 +2612,7 @@ class Repl[version <: Scalac.Versions]
   private def typed[result](probe: Highlight ?=> result)(using System): result =
     def cold: result = probe(using highlighting.typecheckedScala(using scalac, classpath))
 
-    if Repl.coldProbes then cold
+    if switches.coldProbes then cold
     else warmSession().lay(cold): session => session.inspect(probe).or(cold)
 
   // Compiles `sources` through the warm session, opening (or re-opening) it if the effective
@@ -2703,7 +2726,7 @@ class Repl[version <: Scalac.Versions]
   def priming: Boolean = primeLock(primer.present)
 
   def prime(onProgress: (Int, Int) => Unit = (_, _) => ())(using System, Probate): Unit =
-    if !Repl.primingDisabled then primeLock:
+    if !switches.unprimed then primeLock:
       primeable = true
 
       if primer.present then
@@ -2721,7 +2744,7 @@ class Repl[version <: Scalac.Versions]
   // Primes the session's own part again, after a change that retired its compiler. Silent: no
   // listener outlives the priming it asked for.
   private def reprime()(using System, Probate): Unit =
-    if primeable && !Repl.primingDisabled then primeLock:
+    if primeable && !switches.unprimed then primeLock:
       if primer.present then primeAgain = true else launchPrimer(false)
 
   // Called under `primeLock`. The thread has the compile thread's stack, since the scratch
@@ -2749,7 +2772,7 @@ class Repl[version <: Scalac.Versions]
       safely(primeSession())
 
       if cold then
-        val scratch: Repl[version] = Repl.make[version](Repl.Prelude.empty, render)
+        val scratch: Repl[version] = Repl.make[version](Repl.Prelude.empty, render, switches)
         var done: Int = Repl.primingSession
         progress(done)
 
@@ -3269,7 +3292,7 @@ class Repl[version <: Scalac.Versions]
     val kept: List[Text] =
       prelude.imports.map(_.tt).filter(keep) + imports.filter(keep).map(qualifyImport)
 
-    ambientImports + kept.map(Repl.unadvised)
+    ambientImports + kept.map(unadvised)
 
   // The imports every line gets WITHOUT asking, and that `/context` does not list and `/unimport`
   // cannot remove — the REPL's equivalent of the console `println` writes to. Just the ambient
@@ -3495,8 +3518,7 @@ class Repl[version <: Scalac.Versions]
 
       // The scope this line sees, for typing the result and for checking name collisions.
       val context: List[Text] =
-        ambientImports + (prelude.imports.map(_.tt) + sessionImports).map(Repl.unadvised) +
-          imported
+        ambientImports + (prelude.imports.map(_.tt) + sessionImports).map(unadvised) + imported
 
       // A definition or declaration can never be an expression: go STRAIGHT to the
       // definition/statement path, skipping the result-type probe and the try-as-expression
@@ -3938,7 +3960,7 @@ class Repl[version <: Scalac.Versions]
     // The scope a compiled line would see: the prelude's and the user's persistent imports,
     // plus the prior wrapper objects' members and givens (as `import rs$line$N.{given, *}`).
     val persistent: List[Text] =
-      ambientImports + (prelude.imports.map(_.tt) + sessionImports).map(Repl.unadvised)
+      ambientImports + (prelude.imports.map(_.tt) + sessionImports).map(unadvised)
 
     def context: List[Text] = persistent + historyImports()
 
