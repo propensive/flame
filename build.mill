@@ -160,7 +160,6 @@ object settings:
     "spectacular-core",      // /inspect
     "inimitable-core",       // Uuid
     "nomenclature-core",
-    "nomenclature-lexicon",   // the session-name word list
     "ambience-core",         // System properties and the environment
     "aperture-core",
     "denominative-core",
@@ -180,6 +179,7 @@ object settings:
     mvn"dev.propensive:pyrocosm-system:$pyrocosm",
     mvn"dev.propensive:pyrocosm-model:$pyrocosm",
     mvn"dev.propensive:pyrocosm-compiler:$pyrocosm",
+    mvn"dev.propensive:pyrocosm-swarm:$pyrocosm",      // `Names`, which issues a session's name
     mvn"dev.propensive:pyrocosm-media:$pyrocosm")
 
   def clientDeps(soundness: String) = Seq(

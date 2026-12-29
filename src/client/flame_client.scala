@@ -614,6 +614,9 @@ private def basicRepl(intent: SessionIntent, settings: List[Text], terse: Boolea
     case Repl.Reply.Session(_, _, _, Repl.SessionOutcome.Exists) =>
       (FlameBolts(FlameBolts.core, 2, 2), Repl.messages.sessionExists(intent.requestedName))
 
+    case Repl.Reply.Session(_, _, _, Repl.SessionOutcome.Taken) =>
+      (FlameBolts(FlameBolts.core, 2, 3), Repl.messages.nameTaken(intent.requestedName))
+
     case _ =>
       Unset
 

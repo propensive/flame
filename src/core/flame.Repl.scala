@@ -374,13 +374,16 @@ object Repl:
   // What a session request did — the `outcome` a `Reply.Session` carries, so the client can tell
   // success from failure. `Join`/`Create` (from `--join`/`--create`) each have a failure the other
   // lacks: joining a session that does not exist (`Missing`), or creating one whose name is taken
-  // (`Exists`); a bare launch always `Created`s a fresh one. Transmitted as one of these text
+  // (`Exists`); a bare launch always `Created`s a fresh one. A name somebody chose, for `Create`
+  // or for `Session`, may be `Taken`: it is another tool's on this machine, or another daemon's
+  // (`pyrocosm.Names`), and no session is started under it. Transmitted as one of these text
   // tokens (a bare enum of singleton cases does not derive a Tel codec cleanly), matched by value.
   object SessionOutcome:
     val Created: Text = t"created"
     val Joined:  Text = t"joined"
     val Missing: Text = t"missing"
     val Exists:  Text = t"exists"
+    val Taken:   Text = t"taken"
 
   // A request from a connected client. `id` is echoed in the reply so the client
   // can re-associate replies that arrive out of order (a fast `tokenize` may
@@ -1162,6 +1165,7 @@ object Repl:
     def started(name: Text): Text = t"Started session $name"
     def noSession(name: Text): Text = t"No session named '$name'"
     def sessionExists(name: Text): Text = t"A session named '$name' already exists"
+    def nameTaken(name: Text): Text = t"The name '$name' is taken on this machine"
 
     def unknownCommand(line: Text): Text = t"Unknown command: $line"
 

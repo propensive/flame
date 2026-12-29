@@ -2136,6 +2136,18 @@ object Tests extends Suite(m"Flame Tests"):
       . assert: (failure, shown) =>
           failure == t"↯/f.17.2.1 No session named 'work'" && shown.contains(failure.or(t"-"))
 
+      // The reply names the session the connection is on, which is none: the name refused is the
+      // one which was asked for.
+      test(m"a name which is taken on the machine is said to be, with its bolt code"):
+        isolated:
+          val create = ReplInterface.Session.Create(t"work")
+          val (engine, interface) = fresh(ReplInterface.Options(session = create))
+          interface.start()
+          engine.answer(1, Repl.Reply.Session(1, t"", Nil, Repl.SessionOutcome.Taken))
+          interface.failure
+
+      . assert(_ == t"↯/f.17.2.3 The name 'work' is taken on this machine")
+
       test(m"a failed reply is shown after its bolt code's label"):
         isolated:
           val (engine, interface) = fresh()
@@ -3136,6 +3148,61 @@ object Tests extends Suite(m"Flame Tests"):
       . assert:
           case (true, Repl.Outcome.Ran(_, _, _, _, _), Repl.Outcome.Rejected(_))  => true
           case _                                                                  => false
+
+      // A session's name is Pyrocosm's to issue (`pyrocosm.Names`), so that nothing else on the
+      // machine, another tool's run or build among them, is called the same; in a test, which
+      // is no tool's daemon, the names are kept in memory.
+      test(m"a session's name is held for Flame until the session is forgotten"):
+        isolated:
+          def held(name: Text): Boolean = pyrocosm.Names.shared.held.exists: entry =>
+            entry.name == name && entry.tool == t"flame"
+
+          val sessions = Opened(Sessions())
+          val connection = sessions.connection(_ => ())
+          val name: Text = connection.currentName
+          val before: Boolean = held(name)
+          connection.close()
+          (before, sessions.names, held(name))
+
+      . assert(_ == (true, Nil, false))
+
+      test(m"closing the sessions gives back the name of each"):
+        isolated:
+          def held(name: Text): Boolean = pyrocosm.Names.shared.held.exists(_.name == name)
+          val sessions = Opened(Sessions())
+          val issued: Text = sessions.create(lasting = true)
+          val opening: Sessions.Opening = sessions.open(t"names-chosen")
+          val before: (Boolean, Boolean) = (held(issued), held(t"names-chosen"))
+          sessions.close()
+          (opening, before, held(issued), held(t"names-chosen"))
+
+      . assert(_ == (Sessions.Opening.Created, (true, true), false, false))
+
+      // The other holder is the system's first process, which stands for another tool's daemon:
+      // it is running, and it is not this one.
+      test(m"a session is not opened under a name another process holds"):
+        isolated:
+          val other: pyrocosm.Names = pyrocosm.Names(Unset, pid = 1L)
+          other.claim(t"names-elsewhere", t"fume")
+          val sessions = Opened(Sessions())
+          val connection = sessions.connection(_ => ())
+
+          try
+            val created = connection.respond(Repl.Request.Create(1, t"names-elsewhere"))
+            val switched = connection.respond(Repl.Request.Session(2, t"names-elsewhere"))
+            (created, switched, sessions.names)
+          finally
+            connection.close()
+            other.release(t"names-elsewhere")
+
+      . assert:
+          case ( Repl.Reply.Session(1, t"", _, Repl.SessionOutcome.Taken),
+                 Repl.Reply.Session(2, t"", _, Repl.SessionOutcome.Taken),
+                 Nil ) =>
+            true
+
+          case _ =>
+            false
 
       test(m"a Session request switches the connection and lists sessions"):
         isolated:
