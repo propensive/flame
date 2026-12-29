@@ -3245,7 +3245,7 @@ object Tests extends Suite(m"Flame Tests"):
 
       . assert(_ == ((0, 3, 7), (1, 2, 4), false, false))
 
-      // A `HistoryEntry` — the record the client appends to `.pyrocosm/flame/history` for each
+      // A `HistoryEntry` — the record the client appends to the project's history file for each
       // submitted prompt — round-trips through BinTEL (a bare `Text` will not encode at the top
       // level, so the line is wrapped in this struct).
       test(m"a HistoryEntry round-trips through BinTEL"):
@@ -3399,6 +3399,112 @@ object Tests extends Suite(m"Flame Tests"):
       . assert:
           case Repl.Reply.Ran(_, value, _, _, _, _, _, _, _) => value.lay(false)(_.contains(t"42"))
           case _                                             => false
+
+    suite(m"Command line"):
+      test(m"every status of Flame's own is in 32–99, and no two are the same"):
+        pyrocosm.Harness.statuses(statuses)
+
+      . assert(_ == Nil)
+
+      test(m"Flame declares the six statuses its commands end with"):
+        statuses.map(_.code)
+
+      . assert(_ == List(32, 33, 34, 35, 36, 37))
+
+    suite(m"Configuration"):
+      def sourced[value](value: value, origin: pyrocosm.Tool.Origin)
+      :   Optional[pyrocosm.Tool.Sourced[value]] =
+
+        pyrocosm.Tool.Sourced(value, origin)
+
+      import filesystemOptions.deleteRecursively
+      import pyrocosm.Tool.Origin
+
+      test(m"a list from a file is what a launch starts with when no flag names a setting"):
+        Workspace.chosen(Nil, sourced(List(t"experimental", t"async"), Origin.Project))
+
+      . assert(_ == List(t"experimental", t"async"))
+
+      test(m"a flag which names a setting replaces the list a file configures"):
+        Workspace.chosen(List(t"feature"), sourced(List(t"experimental"), Origin.Project))
+
+      . assert(_ == List(t"feature"))
+
+      test(m"a flag which names a setting is added to the list the command line gives"):
+        val listed: List[Text] = List(t"experimental", t"feature")
+        Workspace.chosen(List(t"feature"), sourced(listed, Origin.Invocation))
+
+      . assert(_ == List(t"feature", t"experimental"))
+
+      test(m"with no flag and no list, a launch starts with nothing"):
+        Workspace.chosen(Nil, Unset)
+
+      . assert(_ == Nil)
+
+      test(m"a configured session to join is joined when no flag is given"):
+        sessionIntent(Nil, sourced(t"shared", Origin.User), Unset)
+
+      . assert(_ == SessionIntent.Join(t"shared"))
+
+      test(m"the project's session wins over the user's, whichever it asks for"):
+        sessionIntent(Nil, sourced(t"shared", Origin.User), sourced(t"scratch", Origin.Project))
+
+      . assert(_ == SessionIntent.Create(t"scratch"))
+
+      test(m"one file which names both a session to join and one to create is not valid"):
+        sessionIntent(Nil, sourced(t"shared", Origin.Project), sourced(t"scratch", Origin.Project))
+
+      . assert:
+          case SessionIntent.Invalid(_, _, filed) => filed
+          case _                                  => false
+
+      test(m"the history a project kept in its repository is read once, into its new file"):
+        val directory: Path on Linux =
+          temporaryDirectory/Uuid()(using capricious.Random.secure)
+
+        directory.create[Directory]()
+        val former: Text = (directory/t"former").encode
+        val file: Text = (directory/t"state"/t"history").encode
+
+        try
+          History.append(former, t"first")
+          History.append(former, t"second")
+          val moved: List[Text] = History.open(file, 100, former)
+          History.append(former, t"written to the former file afterwards")
+          History.append(file, t"third")
+          (moved, History.open(file, 100, former), History.load(former).has(t"third"))
+        finally
+          safely(directory.wipe())
+
+      . assert(_ == (List(t"first", t"second"), List(t"first", t"second", t"third"), false))
+
+      test(m"a history over its limit is cut to its most recent entries where it is kept"):
+        val directory: Path on Linux =
+          temporaryDirectory/Uuid()(using capricious.Random.secure)
+
+        directory.create[Directory]()
+        val file: Text = (directory/t"history").encode
+
+        try
+          List(t"one", t"two", t"three").each(History.append(file, _))
+          (History.open(file, 2), History.load(file))
+        finally
+          safely(directory.wipe())
+
+      . assert(_ == (List(t"two", t"three"), List(t"two", t"three")))
+
+      def environment(variables: (Text, Text)*): Environment = new Environment:
+        def variable(name: Text): Optional[Text] = Map(variables*).at(name)
+
+      test(m"a developer switch is on when its variable is set, and not empty"):
+        Repl.Switches.of(environment(t"FLAME_COLD_PROBES" -> t"1", t"FLAME_EAGER_ADVICE" -> t""))
+
+      . assert(_ == Repl.Switches(coldProbes = true))
+
+      test(m"FLAME_COLD compiles cold, and leaves a session unprimed"):
+        Repl.Switches.of(environment(t"FLAME_COLD" -> t"1"))
+
+      . assert(_ == Repl.Switches(cold = true, unprimed = true))
 
     suite(m"REPL block captures outside references"):
       given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)

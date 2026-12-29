@@ -42,9 +42,7 @@ import scala.caps
 // POSIX terminal signal type (whose `.Int` is SIGINT) is named explicitly to resolve the clash. It
 // is `profanity.Interrupt` as of Soundness 0.64 (`Signal` was its former name).
 import soundness.*
-import backstops.silentBackstop
 import classloaders.threadContextClassloader
-import dysasymptotics.linearSize
 import escapade.Faint
 import escapade.Italic
 import filesystemBackends.javaBaseFilesystem
@@ -58,7 +56,7 @@ import pyrocosm.TerminalFrontend
 // compiler driver), so Pyrocosm's tool descriptor is named explicitly: an explicit import beats
 // the wildcard. Its extension methods (`standard`, `version`, `repoFile`, …) are top-level in the
 // `pyrocosm` package, so each is imported by name where it is used.
-import pyrocosm.{Processes, Runtimes, Tool}
+import pyrocosm.{Ports, Processes, Runtimes, Tool, ambient, operands, strays}
 import socketBackends.javaBaseSockets
 import systems.javaBaseSystem
 import temporaryDirectories.systemTemporaryDirectory
@@ -66,19 +64,78 @@ import termcapDefinitions.xtermTrueColorTermcap
 import textMetrics.wideCharacterWidthMetric
 import threads.platformThreads
 
-val Listen = Subcommand("listen", "serve the terminal REPL over TCP, for remote clients")
+// Flame's user interface, in one namespace: its subcommand and its flags. The object exists so
+// that each can carry its natural name (`ui.Set`, `ui.Host`) without a package-level `val`
+// shadowing the Soundness export of the same name for the whole `flame` package, as `Set` would
+// in everything compiled with this module.
+object ui:
+  val Listen = Subcommand("listen", "serve the terminal REPL over TCP, for remote clients")
 
-val Port =
-  Flag[Int]("port", false, List('p'), "a TCP port — the web front-end, or a remote REPL server")
+  // The TCP port of a REPL server: the one `flame listen` serves on, and the one `flame --host`
+  // connects to. It is `listen-port` in a config file, named for its service as every tool's
+  // listener is, since plain `port` there is the web front-end's; on the command line it is
+  // still `--port` or `-p`. `Ports.flameRepl` where nothing says, so that the two ends agree
+  // without configuration.
+  val ListenPort: Tool.PortSetting =
+    Tool.port
+      ( t"listenPort",
+        Ports.flameRepl,
+        t"the TCP port of a REPL server, to serve on or to connect to",
+        List(t"port", 'p') )
 
-val Host =
-  Flag[Text]("host", false, List('H'), "connect to a flame REPL server running on this host")
+  val Basic =
+    Flag[Unit]("basic", false, Nil, "run a minimal, in-process, synchronous line-based REPL")
 
-val Join = Flag[Text]("join", false, List('j'), "join an existing REPL session by name")
-val Create = Flag[Text]("create", false, List('c'), "create a new REPL session with the given name")
+  // The settings: each is read from its flag, then the `flame.*` system property, the `FLAME_*`
+  // environment variable, the project's `config.tel` and the user's, where its keyword is its
+  // name (see `Workspace`).
+  val Host: Setting of Text =
+    Setting[Text](t"host", t"connect to a flame REPL server running on this host", List('H'))
 
-val Basic =
-  Flag[Unit]("basic", false, Nil, "run a minimal, in-process, synchronous line-based REPL")
+  val Join: Setting of Text =
+    Setting[Text](t"join", t"join an existing REPL session by name", List('j'))
+
+  val Create: Setting of Text =
+    Setting[Text](t"create", t"create a new REPL session with the given name", List('c'))
+
+  val History: Setting of Text =
+    Setting[Text](t"history", t"how many lines of the project's prompt history to keep (100)")
+
+  // The lists: on the command line, their entries are separated by `:`; in a file, each is a
+  // line. A list from the command line replaces one a file configures.
+  val Set: Setting of Text =
+    Setting[Text](t"set", t"the compiler settings to enable on startup, as `/set` does")
+
+  val Language: Setting of Text =
+    Setting[Text](t"language", t"the language features to enable on startup, as `/language` does")
+
+  val Classpath: Setting of Text =
+    Setting[Text](t"classpath", t"the JARs and directories to load on startup, as `/classload`")
+
+// The exit statuses of Flame's own, declared as objects (a `Status` must be an `object`, not a
+// `val`: soundness#1811) so that the precise union of an `execute` block's result type documents
+// them: `Status.Admissible` reifies the union, and the manpage's EXIT STATUS section is written
+// from it. They are numbered from 32, since the statuses below that are Pyrocosm's, and mean the
+// same in every tool: a command line which is not understood is `Tool.UsageError` (2), and a
+// configuration which is not valid `Tool.Misconfigured` (17).
+object SessionFailed extends Status(32, t"the session could not be opened as it was asked for")
+
+object ServerUnreachable
+extends Status(33, t"a REPL server could not be reached, or could not be started")
+
+object TerminalFailed extends Status(34, t"the terminal could not be initialised")
+object AddressInUse extends Status(35, t"the port or the socket to serve on is already in use")
+object ServerFailed extends Status(36, t"the REPL server failed while it was serving")
+
+object SeveralServers
+extends Status(37, t"several REPL servers are running, and the client cannot choose between them")
+
+// How a conversation with a REPL server ends, whichever way the server was reached.
+private type Conversed = Exit | TerminalFailed.type | SessionFailed.type
+
+// Every status of Flame's own, for its suite to check (`Harness.statuses`).
+val statuses: List[Status] =
+  List(SessionFailed, ServerUnreachable, TerminalFailed, AddressInUse, ServerFailed, SeveralServers)
 
 // Flame as Pyrocosm's `Tool`: the name of the command and of its configuration directories
 // (`.pyrocosm/flame/config.tel` in a project, `~/.config/flame/config.tel` for the user), the prose
@@ -125,37 +182,6 @@ object FlameWeb extends Tool.Web:
 val settingFlags: List[(Repl.Setting, Flag of Unit)] =
   Repl.settings.map: setting => (setting, Flag[Unit](setting.name, false, Nil, setting.description))
 
-// Exoskeleton's derived `Int is Interpretable` decodes through a `Decodable[Int]` that captures its
-// `Tactic[NumberError]`; under capture checking that impure instance cannot satisfy `Flag.apply`'s
-// pure `Interpretable` requirement. This local, pure interpreter parses the argument with `safely`,
-// yielding `Unset` for an absent or non-numeric value — so a `Port().or(default)` read falls back
-// exactly as the old `recover`/`protect` on `NumberError` did, without a tracked capability.
-given (Int is Interpretable) = new Interpretable:
-  type Self = Int
-
-  def interpret(arguments: List[Argument]): Optional[Int] =
-    arguments.head.lay(Unset): value => safely(value().as[Int])
-
-// `execute` runs its block with an ambient `Invocation`/`Resident` whose derived capabilities
-// (`Stdio`, `Console`, `Environment`) are tracked; flame's command bodies take them as pure `using`
-// parameters. Seal all three once here — they outlive the command they drive — so every command
-// body type-checks under capture checking without a per-site cast. The capabilities are threaded
-// through `body`'s context-function type so they resolve to the sealed givens below (not the
-// capturing ones at the call site). Replaces a bare `execute(body)` at each dispatch arm. The
-// block's parameters are bound by name: left to inference under the `cli` block's capture
-// restriction, the invocation's root is created at the wrong level.
-private inline def command
-  ( inline body: (erased effectful: Effectful) ?=> (Stdio, Console, Environment) ?=> Exit )
-  ( using Cli )
-:   Execution =
-
-  execute:
-    (erased effectful: Effectful) ?=> (invocation: Invocation) ?=>
-      given Stdio = caps.unsafe.unsafeAssumePure(invocation.stdio)
-      given Console = caps.unsafe.unsafeAssumePure(summon[Console])
-      given Environment = caps.unsafe.unsafeAssumePure(invocation.environment)
-      body
-
 // The settings named by their own flags (`--experimental`, `--feature`, …).
 //
 // EVERY flag is read, not just until one matches: reading a flag is what registers it with
@@ -165,20 +191,20 @@ private inline def command
 private def flaggedSettings(using Cli, Interpreter): List[Repl.Setting] =
   settingFlags.filter { (_, flag) => flag().present }.map: (setting, _) => setting
 
-// The commands to run on startup: the `/set`/`/language` settings named by flags and by the
-// workspace's `config.tel` (see `Workspace`), then a `/classload` per configured classpath entry.
-// Compiler settings are applied FIRST, so `--experimental` unlocks the experimental `--language`
-// features named alongside it — `/language captureChecking` is rejected until `/set experimental`
-// has run — and the classpath last, once the compiler is configured. A setting named by both a flag
-// and the file is applied once.
+// The commands to run on startup: the `/set`/`/language` settings named by flags or configured
+// (see `Workspace`), then a `/classload` per classpath entry. Compiler settings are applied FIRST,
+// so `--experimental` unlocks the experimental `--language` features named alongside it —
+// `/language captureChecking` is rejected until `/set experimental` has run — and the classpath
+// last, once the compiler is configured. A flag which names a setting replaces the configured
+// list of its kind (`Workspace.chosen`), and a setting named twice is applied once.
 private def startupCommands(flagged: List[Repl.Setting], workspace: Workspace.Config): List[Text] =
   def named(kind: Repl.Kind): List[Text] = flagged.filter(_.kind == kind).map(_.name)
-  def distinct(names: List[Text]): List[Text] = names.distinct
 
-  val sets: List[Text] = distinct(named(Repl.Kind.Set) + workspace.sets).map: name => t"/set $name"
+  val sets: List[Text] =
+    Workspace.chosen(named(Repl.Kind.Set), workspace.sets).map: name => t"/set $name"
 
   val languages: List[Text] =
-    distinct(named(Repl.Kind.Language) + workspace.languages).map: name => t"/language $name"
+    Workspace.chosen(named(Repl.Kind.Language), workspace.languages).map: name => t"/language $name"
 
   val classpath: List[Text] = workspace.classpath.map: entry => t"/classload $entry"
 
@@ -187,27 +213,19 @@ private def startupCommands(flagged: List[Repl.Setting], workspace: Workspace.Co
 // How a launch chooses its session: create a fresh one under a made-up name (the default, when
 // neither flag is given), JOIN a named existing one (`--join`), or CREATE a named new one
 // (`--create`). `Invalid` carries the message for a misuse — both flags at once, or a flag with no
-// name — and its code, caught before any connection is attempted.
+// name — and its code, caught before any connection is attempted; `filed` is whether it is the
+// configuration file which is at fault, and not the command line.
 enum SessionIntent:
   case Default
   case Join(name: Text)
   case Create(name: Text)
-  case Invalid(bolt: fulminate.Bolt, message: Text)
+  case Invalid(bolt: fulminate.Bolt, message: Text, filed: Boolean)
 
   // The requested name, for a failure message; empty for `Default`/`Invalid`.
   def requestedName: Text = this match
     case SessionIntent.Join(name)   => name
     case SessionIntent.Create(name) => name
     case _                          => t""
-
-// Reads `--join`, its operand completing to the names of the sessions on the live local servers —
-// so `flame --join <TAB>` (or `--join=<TAB>`) offers the sessions that can be joined. The
-// suggestions are gathered LAZILY, only when a completion lands on the operand; the `Discoverable`
-// closes over nothing tracked and probes the sockets itself. Returns the flag handle so the caller
-// can see both whether the flag appeared and its operand.
-private def joinFlag()(using Cli, Interpreter): Prospective[Text] =
-  given discoverable: (Text is Discoverable) = (_, _) => liveSessionNames().map(Suggestion(_))
-  Join()
 
 // Whether a flag TOKEN appears in the raw arguments, in any spelling — `--long`, `--long=value`,
 // `-s`, or a short flag with an attached value (`-sVALUE`). Used to detect a flag given WITHOUT a
@@ -218,42 +236,51 @@ private def flagGiven(arguments: List[Argument], long: Text, short: Char): Boole
     text == long || text.starts(t"$long=") || text == t"-$short" ||
       (text.starts(t"-$short") && !text.starts(t"--"))
 
-// Resolves the session intent from the `--join`/`--create` flags and the workspace config. The
-// flags win; only when NEITHER flag appears is the config consulted (its own `join`/`create`
-// keys). A flag present without a name, or both a join and a create at once, is `Invalid`.
-private def sessionIntent
+// Resolves the session intent from the `join` and `create` settings, each as the cascade gives
+// it, with where it was written. A flag wins: given `--join`, a configured `create` is not
+// consulted, and likewise the other way. A flag present without a name, or both flags at once,
+// is `Invalid`. With neither flag, the setting written nearer the invocation wins (a variable's
+// over the project's file, and that over the user's), and one source which names both a session
+// to join and one to create is `Invalid`, exactly as passing both flags is.
+def sessionIntent
   ( arguments: List[Argument],
-    join:      Prospective[Text],
-    create:    Prospective[Text],
-    workspace: Workspace.Config )
+    join:      Optional[Tool.Sourced[Text]],
+    create:    Optional[Tool.Sourced[Text]] )
 :   SessionIntent =
 
-  // A value flag reports `present` only once its operand PARSES (`Prospective.present` is
-  // `value.present`), so a bare `--join` with no name would look absent and silently fall through
-  // to the default. Presence is therefore read from the raw arguments — the flag TOKEN in any of
-  // its forms — and the name from the parsed operand, so a flag with no name is a caught error.
+  // A setting reads its flag only once its operand PARSES, so a bare `--join` with no name would
+  // look absent and silently fall through to what is configured. Presence is therefore read
+  // from the raw arguments — the flag TOKEN in any of its forms — and the name from the
+  // invocation's own value, so a flag with no name is a caught error.
   val joinGiven:   Boolean = flagGiven(arguments, t"--join", 'j')
   val createGiven: Boolean = flagGiven(arguments, t"--create", 'c')
 
-  // Each misuse is a variant of the client's first error.
-  def invalid(variant: Int, message: Text): SessionIntent =
-    SessionIntent.Invalid(FlameBolts(FlameBolts.client, 1, variant), message)
+  def invoked(setting: Optional[Tool.Sourced[Text]]): Optional[Text] = setting.let: setting =>
+    if setting.origin == Tool.Origin.Invocation then setting.value else Unset
 
-  if joinGiven && createGiven then
-    invalid(1, t"Specify only one of --join and --create")
+  // Each misuse is a variant of the client's first error.
+  def invalid(variant: Int, message: Text, filed: Boolean = false): SessionIntent =
+    SessionIntent.Invalid(FlameBolts(FlameBolts.client, 1, variant), message, filed)
+
+  val both: SessionIntent = invalid(1, t"Specify only one of --join and --create")
+
+  if joinGiven && createGiven then both
   else if joinGiven then
-    join.value.lay(invalid(2, t"--join requires a session name"))(SessionIntent.Join(_))
+    invoked(join).lay(invalid(2, t"--join requires a session name"))(SessionIntent.Join(_))
   else if createGiven then
     val missing: SessionIntent = invalid(3, t"--create requires a session name")
-    create.value.lay(missing)(SessionIntent.Create(_))
+    invoked(create).lay(missing)(SessionIntent.Create(_))
   else
-    (workspace.join, workspace.create) match
-      case (join: Text, create: Text) =>
-        invalid(4, t"config.tel names both a join and a create session")
+    join.lay(create.lay(SessionIntent.Default) { create => SessionIntent.Create(create.value) }):
+      join =>
+        create.lay(SessionIntent.Join(join.value)): create =>
+          val same: Boolean = join.origin == create.origin
+          val message: Text = t"config.tel names both a join and a create session"
 
-      case (join: Text, _)   => SessionIntent.Join(join)
-      case (_, create: Text) => SessionIntent.Create(create)
-      case _                 => SessionIntent.Default
+          if same && join.origin == Tool.Origin.Invocation then both
+          else if same then invalid(4, message, filed = true)
+          else if join.origin.ordinal < create.origin.ordinal then SessionIntent.Join(join.value)
+          else SessionIntent.Create(create.value)
 
 // The names of every session on every live local REPL server: each per-process socket in the
 // socket directory is asked (with an empty `Session` request, which reports without switching —
@@ -284,9 +311,80 @@ private def liveSessionNames(): List[Text] =
 
   socketPaths(socketDirectory).bind[List[Text], Text, List[Text]](ask).distinct
 
-// The default TCP port for `flame listen` (a remote-reachable REPL server) and for `flame --host`
-// when no `--port` is given. Arbitrary, but stable so the two ends agree without configuration.
-val defaultPort: Int = 4319
+// What a launch of the terminal REPL asks for: every flag and setting it takes, read once, with
+// the options it does not take (`strays`) and whether it was given an operand, which it has none
+// of (`extra`); either makes the command line one which is not understood. `unread` is a
+// configuration file which is there and is not TEL (see `Workspace`).
+private case class Launch
+  ( basic:    Boolean,
+    host:     Optional[Text],
+    port:     Tool.Ported,
+    intent:   SessionIntent,
+    settings: List[Text],
+    history:  Workspace.HistoryConfig,
+    unread:   Optional[Text],
+    strays:   List[Text],
+    extra:    Boolean ):
+
+  def mistaken: Boolean = !strays.nil || extra
+
+// How the terminal REPL is launched with options, for a command line which is not understood.
+private val launchSynopsis: Text =
+  t"flame [--basic] [--host <host>] [--port <port>] [--join <name> | --create <name>] " +
+    t"[--<setting>...]"
+
+// Whether a command line is the REPL's: bare, or led by a flag, which belongs to the bare action.
+private def replInvoked(arguments: List[Argument]): Boolean =
+  arguments.head.lay(true): (argument: Argument) => argument().starts(t"-")
+
+// EVERY flag and setting a launch accepts is read here, unconditionally and before any
+// `ambient`, so that all of them register and are offered together for `flame --<TAB>`. Reading
+// them lazily — at the point each is needed — would register only those on the branch actually
+// taken, and reading them inside `ambient` would register none of them at all. The settings are
+// read from the INVOCATION's working directory and environment (each daemon client has its
+// own), never the daemon process's.
+//
+// `--join`'s operand completes to the names of the sessions on the live local servers, so
+// `flame --join <TAB>` (or `--join=<TAB>`) offers the sessions that can be joined. The suggestions
+// are gathered LAZILY, only when a completion lands on the operand; the `Discoverable` closes
+// over nothing tracked and probes the sockets itself.
+//
+// `--version` and `--help` are accepted, since `Flame.standard` reads them where a flag leads the
+// line, as are the settings of the daemon's services; any other option is a stray.
+private def launch(arguments: List[Argument])
+  ( using cli: Cli, interpreter: Interpreter, environment: Environment, configurator: Configurator )
+:   Launch =
+
+  val sessions: Text is Discoverable = (_, _) => liveSessionNames().map(Suggestion(_))
+  val directory: Text = cli.workingDirectory.directory()
+  val workspace: Workspace.Config = Workspace.config(directory, sessions)
+
+  val settings: List[Text]    = startupCommands(flaggedSettings, workspace)
+  val basic:    Boolean       = ui.Basic().present
+  val port:     Tool.Ported   = Flame.port(ui.ListenPort)
+  val intent:   SessionIntent = sessionIntent(arguments, workspace.join, workspace.create)
+
+  val listen: Setting of Text = ui.ListenPort.setting
+
+  val own: List[Flag | Setting] =
+    List(ui.Host, listen, ui.Join, ui.Create, ui.History, ui.Set, ui.Language, ui.Classpath)
+
+  val services: List[Flag | Setting] = Flame.serviceSettings
+  val standard: List[Flag | Setting] = List(ui.Basic, Tool.ui.Version, Tool.ui.HelpFlag)
+  val named: List[Flag | Setting] = settingFlags.map(_(1))
+  val valued: List[Flag | Setting] = own + services
+  val accepted: List[Flag | Setting] = valued + standard + named
+
+  Launch
+    ( basic,
+      workspace.host,
+      port,
+      intent,
+      settings,
+      workspace.history,
+      workspace.unread,
+      arguments.strays(accepted),
+      !arguments.operands(valued).nil )
 
 // The client's command dispatch. The `@main` entry point and burdock's `externalize` wrapper live
 // alone in the `launcher` module (`src/launcher/flame_launcher.scala`), which depends on this
@@ -294,14 +392,18 @@ val defaultPort: Int = 4319
 // jar hashes and the repackager turns them into on-demand `Burdock-Require` downloads instead of
 // inlining them.
 //
-// `Flame.standard` handles the standard subcommands (`about`, `install`, `quit`) and `--version`
-// first, launches the web front-end once per daemon if a `config.tel` asks for it, and falls
-// through to flame's own dispatch otherwise. The `Configurator` it provides serves `Setting`s,
-// which flame does not use: its configuration is read whole, as `Workspace.Config`, below.
+// `Flame.standard` handles the standard subcommands (`about`, `help`, `install`, `quit`) and
+// `--version` first, launches the web front-end once per daemon if a `config.tel` asks for it,
+// and falls through to flame's own dispatch otherwise. The `Configurator` it provides is the
+// cascade flame's `Setting`s are read through (`launch`, `Workspace.config`).
 // In an object, for its `uses` clause: `cli` supervises under the global `threads`, and watches
 // its state files with the default `Watcher`, and both are capabilities a definition at the top
 // level may not reach undeclared.
 object Client uses parasite.threads, surveillance.Watcher:
+  // What ends an invocation which a failure escaped: reported, with its code, on standard error,
+  // and `Tool.Crashed`. Declared before the executive, which takes it.
+  given Backstop = Flame.backstop
+
   // The executive supervises under the global `threads`, which its type records, while `cli`
   // takes a pure one; `Client` declares that use itself, so the capture is vouched away here.
   given executive: exoskeleton.executives.CompletionsExecutive =
@@ -310,27 +412,18 @@ object Client uses parasite.threads, surveillance.Watcher:
   def run(): Unit =
     cli:
       Flame.standard:
-        // The project's `.pyrocosm/flame/config.tel`, resolved from the INVOCATION's working
-        // directory (each daemon client has its own), never the daemon process's. Its startup
-        // settings, classpath and connection defaults are folded into every launch below.
-        val workspace: Workspace.Config = Workspace.config(summon[Cli].workingDirectory.directory())
-
-        // The prompt-history file and entry limit for this project (see `flame.History`): resolved
-        // from the same invocation working directory, and Unset (no persistence) unless a
-        // `.pyrocosm/flame` directory exists at or above it.
-        val history: Workspace.HistoryConfig =
-          Workspace.historyConfig(summon[Cli].workingDirectory.directory())
-
         // This invocation's directory and environment, reported to the session (see `ReplContext`).
         val context: ClientContext =
           ClientContext
             ( summon[Cli].workingDirectory.directory(), environmentPairs(summon[Cli].environment) )
 
         arguments match
-          // `flame -<flag>…` — the terminal REPL with options: `-s NAME` joins a session,
-          // `--host HOST` (with optional `--port`) connects to a remote server (`flame listen`),
-          // and the settings flags enable settings on startup. This case fires only when the first
-          // token is a FLAG (`head` begins with `-`), which cannot be a subcommand.
+          // `flame`, and `flame -<flag>…` — the terminal REPL (which connects to, or starts, a
+          // background socket server), with whatever its configuration asks for: `--join NAME`
+          // joins a session, `--host HOST` (with optional `--port`) connects to a remote server
+          // (`flame listen`), and the settings flags enable settings on startup. This case fires
+          // only for a bare command line, or when the first token is a FLAG, which cannot be a
+          // subcommand: a leading flag belongs to the bare action, the REPL.
           //
           // It is matched FIRST so that, when the word being completed is a flag, the subcommand
           // patterns below are never evaluated. Matching a `Subcommand` also SUGGESTS it, and a
@@ -339,61 +432,96 @@ object Client uses parasite.threads, surveillance.Watcher:
           // `flame --exp<TAB>` offering `serve`/`listen`/`install` and no flags at all. Ordering
           // costs nothing at run time: a subcommand never begins with `-`, so no invocation changes
           // meaning.
-          case Argument(head) :: _ if head.starts(t"-") =>
-            // EVERY flag this command accepts is read here, unconditionally and before any
-            // `command`, so that all of them register and are offered together for `flame --<TAB>`.
-            // Reading them lazily — at the point each is needed — would register only those on the
-            // branch actually taken, and reading them inside `command` would register none of them
-            // at all.
-            val settings: List[Text]     = startupCommands(flaggedSettings, workspace)
-            val basic:    Boolean        = Basic().present
-            val host:     Optional[Text] = Host().value.or(workspace.host)
-            val port:     Int            = Port().value.or(workspace.port).or(defaultPort)
-            // Both flags are read (registering them, and `--join`'s completion) before any branch.
-            val intent:   SessionIntent  = sessionIntent(arguments, joinFlag(), Create(), workspace)
-
-            // `flame --basic` — a minimal, self-contained, in-process synchronous REPL (no socket
-            // server, no TUI). Checked before `--host`, so it never falls through to a
-            // remote/socket connection; it still honours the startup settings. `--join`/`--create`
-            // do not apply to its single in-process session, so they are simply ignored here.
-            if basic then command(basicRepl(settings))
-            else intent match
-              case SessionIntent.Invalid(bolt, message) => command(sessionArgError(bolt, message))
-
-              case intent => host match
-                case host: Text =>
-                  command(connectRemote(host, port, intent, settings, history, context))
-
-                case _ =>
-                  command(connectSocket(intent, settings, history, context))
+          case _ if replInvoked(arguments) =>
+            val asked: Launch = launch(arguments)
+            ambient(begin(asked, context))
 
           // `flame listen [--port N | -p N]` — a REPL server bound to a TCP port (not a per-process
           // UNIX socket), so a `flame --host` client on another machine can reach its sessions.
-          // Defaults to `defaultPort`; a non-numeric `--port` also falls back to it.
-          case Listen() :: _ =>
-            val port: Int = Port().value.or(workspace.port).or(defaultPort)
-            command(serve(port))
+          // The port is `--port`, else `listen-port` as the cascade gives it, else
+          // `Ports.flameRepl`. Any other option, or an operand, is a command line which is not
+          // understood, and so is a port which is not one.
+          case ui.Listen() :: rest =>
+            val port: Tool.Ported = Flame.port(ui.ListenPort)
+            val accepted: List[Flag | Setting] = List(ui.ListenPort.setting)
+            val strays: List[Text] = rest.strays(accepted)
+            val extra: Boolean = !rest.operands(accepted).nil
+            ambient(listen(port, strays, extra))
 
           // Internal: the per-process UNIX-socket REPL server that `connectSocket`/`launchServer`
           // spawns in the background (see `launchServer`). Not a user-facing command — `serve` now
           // serves the web front-end — so it uses a distinct argument the launcher passes itself.
           case Argument(t"serve-socket") :: Nil =>
-            command(serveSocket())
+            ambient(serveSocket())
 
-          // `flame` — the terminal REPL (connects to, or starts, a background socket server). Bare
-          // `flame` starts a new session, with whatever the workspace's `config.tel` asks for.
-          case Nil =>
-            sessionIntent(Nil, Join(), Create(), workspace) match
-              case SessionIntent.Invalid(bolt, message) => command(sessionArgError(bolt, message))
-
-              case intent =>
-                command(connectSocket(intent, startupCommands(Nil, workspace), history, context))
-
+          // Any other first word is a subcommand Flame does not have: its usage, on standard
+          // error, as a command line which is not understood. It is `begin`'s to say, with no
+          // launch to begin, so that this arm, which is the one the help tree's probe of the
+          // root takes, has the statuses of the bare action for the manpage to list.
           case _ =>
-            command(Exit.Fail(1))
+            ambient(begin(Unset, context))
+
+// How a launch of the terminal REPL ends: every status of the bare action, which is what the
+// EXIT STATUS section of the manpage lists for `flame` itself.
+private type Launched =
+  Conversed | Tool.UsageError.type | Tool.Misconfigured.type | ServerUnreachable.type |
+    SeveralServers.type
+
+// Begins what a command line which is the REPL's asks for (`launch`), or refuses it; with no
+// launch, the command line began with a word which is no subcommand, and Flame's usage is the
+// answer.
+//
+// An option the REPL does not take, or an operand, of which it takes none, is a command line
+// which is not understood, and a configuration file which is not TEL a configuration which is
+// not valid: no session is started for either. One body, and so one `ambient`, for every way a
+// launch can end: the statuses the manpage lists are those of the type it returns.
+private def begin(asked: Optional[Launch], context: ClientContext)
+  ( using Stdio, Monitor, Probate, Console, Environment, System, Resident )
+:   Launched =
+
+  asked.lay[Launched](Flame.usage(List(ui.Listen))): asked =>
+    if asked.mistaken then Flame.misuse(launchSynopsis, asked.strays)
+    else asked.unread.lay[Launched](start(asked, context))(unreadable(_))
+
+// `flame --basic` — a minimal, self-contained, in-process synchronous REPL (no socket server, no
+// TUI) — is checked before `--host`, so it never falls through to a remote/socket connection; it
+// still honours the startup settings. `--join`/`--create` do not apply to its single in-process
+// session, so they are simply ignored there. The port matters only to a connection to another
+// host, and one which is not a port is refused there, in place of connecting to one nobody chose.
+private def start(asked: Launch, context: ClientContext)
+  ( using Stdio, Monitor, Probate, Console, Environment, System, Resident )
+:   Launched =
+
+  if asked.basic then basicRepl(asked.settings) else asked.intent match
+    case SessionIntent.Invalid(bolt, message, filed) =>
+      if filed then misconfigured(bolt, message) else sessionArgError(bolt, message)
+
+    case intent => asked.host match
+      case host: Text => asked.port.number match
+        case port: Int =>
+          connectRemote(host, port, intent, asked.settings, asked.history, context)
+
+        case _ =>
+          Flame.misported(asked.port)
+
+      case _ =>
+        connectSocket(intent, asked.settings, asked.history, context)
+
+// `flame listen`: any option but the port, or an operand, is a command line which is not
+// understood, and so is a port which is not one.
+private def listen(port: Tool.Ported, strays: List[Text], extra: Boolean)
+  ( using Stdio, Monitor, Probate, System, Environment )
+:   Exit | Tool.UsageError.type | Tool.Misconfigured.type | AddressInUse.type | ServerFailed.type =
+
+  if !strays.nil || extra then Flame.misuse(t"flame listen [--port <port>]", strays)
+  else port.number match
+    case number: Int => serve(number)
+    case _           => Flame.misported(port)
 
 // Runs a REPL server on the given TCP port and blocks until interrupted.
-private def serve(portNumber: Int)(using Stdio, Monitor, Probate, System): Exit =
+private def serve(portNumber: Int)(using Stdio, Monitor, Probate, System, Environment)
+:   Exit | Tool.UsageError.type | AddressInUse.type | ServerFailed.type =
+
   given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
   given Classloader = serverClassloader
 
@@ -403,14 +531,15 @@ private def serve(portNumber: Int)(using Stdio, Monitor, Probate, System): Exit 
         report(FlameBolts(FlameBolts.client, 2, 1).carrying(error.bolt))
           ( t"Port $portNumber is unavailable" )
 
-        Exit.Fail(5)
+        AddressInUse
 
       case error: Error =>
         report(FlameBolts(FlameBolts.client, 2, 2).carrying(error.bolt))(t"${error.message}")
-        Exit.Fail(6)
+        ServerFailed
 
     . protect:
-        val sessions = Sessions(Repl.Rendering.Exhibit(ansi = true), frontend = true)
+        val switches: Repl.Switches = Repl.Switches.of(summon[Environment])
+        val sessions = Sessions(Repl.Rendering.Exhibit(ansi = true), frontend = true, switches)
         val service  = sessions.serve(port)
         Out.println(t"Serving a REPL on port $portNumber (Ctrl+C or /quit to stop)")
         sessions.awaitQuit()
@@ -426,11 +555,16 @@ private def serve(portNumber: Int)(using Stdio, Monitor, Probate, System): Exit 
 // in `Rendering.Inspect` (teletype/text) mode by default. `--set`/`--language` startup settings are
 // applied first; `/quit` (or Ctrl+D / EOF) ends the session. `async` has no effect here (every
 // submission runs synchronously), so `/set async` is intercepted with a short notice.
-private def basicRepl(settings: List[Text])(using Stdio, Monitor, Probate, System, Resident): Exit =
+private def basicRepl(settings: List[Text])
+  ( using Stdio, Monitor, Probate, System, Resident, Environment )
+:   Exit =
+
   given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
   given Classloader = serverClassloader
 
-  val repl: Repl[3.9] = Repl.make[3.9](Repl.Prelude.empty)
+  // The developer switches are this invocation's (`Repl.Switches`), not the daemon's.
+  val switches: Repl.Switches = Repl.Switches.of(summon[Environment])
+  val repl: Repl[3.9] = Repl.make[3.9](Repl.Prelude.empty, switches = switches)
   repl.prime()
 
   // A `BufferedReader` over the `Stdio`'s own input: turbulence reads bytes and characters, but
@@ -525,7 +659,9 @@ private def socketFile: Text = t"$socketDirectory/${ProcessHandle.current.nn.pid
 
 // Runs a REPL server on a per-process UNIX domain socket (used when no port is
 // given) and blocks until quit, unlinking the socket file on the way out.
-private def serveSocket()(using Stdio, Monitor, Probate, System): Exit =
+private def serveSocket()(using Stdio, Monitor, Probate, System, Environment)
+:   Exit | AddressInUse.type | ServerFailed.type =
+
   given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
   given Classloader = serverClassloader
 
@@ -556,7 +692,10 @@ private def serveSocket()(using Stdio, Monitor, Probate, System): Exit =
       if !directory.existent() then directory.create[Directory]()
       socketPath.as[Path on Linux].wipe()
 
-    val sessions = Sessions(Repl.Rendering.Exhibit(ansi = true), frontend = true)
+    // The developer switches are those of the invocation which serves, which `launchServer` gave
+    // those of the client which asked for a server (`Repl.Switches`), not the daemon's.
+    val switches: Repl.Switches = Repl.Switches.of(summon[Environment])
+    val sessions = Sessions(Repl.Rendering.Exhibit(ansi = true), frontend = true, switches)
 
     // A bind failure here means another server already holds this per-process socket path; it is
     // reported like any other failure to serve.
@@ -565,7 +704,7 @@ private def serveSocket()(using Stdio, Monitor, Probate, System): Exit =
         report(FlameBolts(FlameBolts.client, 2, 3).carrying(error.bolt))
           ( t"Could not serve on $socketPath: the socket is already in use" )
 
-        Exit.Fail(5)
+        AddressInUse
 
     . protect:
         val service = sessions.serve(socketPath)
@@ -584,7 +723,7 @@ private def serveSocket()(using Stdio, Monitor, Probate, System): Exit =
     report(FlameBolts(FlameBolts.client, 2, 4).carrying(FlameBolts.of(error)))
       ( t"Could not serve on $socketPath: ${error.toString.tt}" )
 
-    Exit.Fail(6)
+    ServerFailed
 
 // Builds the classloader the REPL compiles against inside the Ethereal daemon.
 //
@@ -614,28 +753,28 @@ private def serverClassloader(using System): Classloader =
       new Classloader(jn.URLClassLoader(entries, threadContextClassloader.java))
   catch case _: Throwable => threadContextClassloader
 
-// Prints a failure's message after the label of its bolt code, as `fulminate.Error#labelled`
-// writes one.
+// Says what is wrong as every tool does (`Tool#complain`): on standard error, Flame's name, the
+// label of the failure's bolt code, and its message.
 private def report(bolt: fulminate.Bolt)(message: Text)(using Stdio): Unit =
-  Out.println(t"${bolt.label} $message")
+  Flame.complain(bolt, message)
 
-private def invalidPort(portNumber: Int)(using Stdio): Exit =
+private def invalidPort(portNumber: Int)(using Stdio): Tool.UsageError.type =
   report(FlameBolts(FlameBolts.client, 3, 1))(t"$portNumber is not a valid TCP port")
-  Exit.Fail(2)
+  Tool.UsageError
 
-private def missingHost(using Stdio): Exit =
+private def missingHost(using Stdio): Tool.UsageError.type =
   report(FlameBolts(FlameBolts.client, 3, 2))
     ( t"The --host flag needs the hostname of a flame server to connect to" )
 
-  Exit.Fail(2)
+  Tool.UsageError
 
-private def invalidHost(host: Text)(using Stdio): Exit =
+private def invalidHost(host: Text)(using Stdio): Tool.UsageError.type =
   report(FlameBolts(FlameBolts.client, 3, 3))(t"'$host' is not a valid hostname")
-  Exit.Fail(2)
+  Tool.UsageError
 
-private def unreachableRemote(host: Text, portNumber: Int)(using Stdio): Exit =
+private def unreachableRemote(host: Text, portNumber: Int)(using Stdio): ServerUnreachable.type =
   report(FlameBolts(FlameBolts.client, 4, 1))(t"Could not connect to $host:$portNumber")
-  Exit.Fail(3)
+  ServerUnreachable
 
 // Runs `body` over a fresh TCP connection to `endpoint` — always closing it afterwards —
 // or returns `Unset` if the connection is refused. `Connectable.tcpEndpoint` is honestly tracked
@@ -662,27 +801,44 @@ private def connectDomain[result](socket: Uds)(body: Duplex => result): Optional
   . protect:
     try socket.duplex(body) catch case _: ji.IOException => Unset
 
-private def unreachableSocket(path: Text)(using Stdio): Exit =
+private def unreachableSocket(path: Text)(using Stdio): ServerUnreachable.type =
   report(FlameBolts(FlameBolts.client, 4, 2))(t"Could not connect to $path")
-  Exit.Fail(3)
+  ServerUnreachable
 
-private def failedToLaunch(using Stdio): Exit =
+private def failedToLaunch(using Stdio): ServerUnreachable.type =
   val hint: Text = serverLog.lay(t"") { log => t" (see $log)" }
   report(FlameBolts(FlameBolts.client, 4, 3))(t"Could not start a REPL server$hint")
-  Exit.Fail(3)
+  ServerUnreachable
 
 // Reports a misuse of `--join`/`--create` (both at once, or a flag with no name) and fails, without
 // attempting any connection.
-private def sessionArgError(bolt: fulminate.Bolt, message: Text)(using Stdio): Exit =
+private def sessionArgError(bolt: fulminate.Bolt, message: Text)(using Stdio)
+:   Tool.UsageError.type =
+
   report(bolt)(message)
-  Exit.Fail(2)
+  Tool.UsageError
+
+// A configuration file which is there, and is not a TEL document: nothing it was to say would
+// be done, so the launch is refused, where it was once made as though there were no file.
+private def unreadable(file: Text)(using Stdio): Tool.Misconfigured.type =
+  report(FlameBolts(FlameBolts.client, 7))(t"$file could not be read as a TEL document")
+  Tool.Misconfigured
+
+// The same of a configuration which is at fault (a file naming both a session to join and one to
+// create), which no command line could put right.
+private def misconfigured(bolt: fulminate.Bolt, message: Text)(using Stdio)
+:   Tool.Misconfigured.type =
+
+  report(bolt)(message)
+  Tool.Misconfigured
 
 // Starts a REPL server in the background — a detached `flame serve-socket` process on its
 // own per-process domain socket — waits for it to bind, and connects to it. Because
 // the server is a separate process it outlives this client, so the same session can
 // be reconnected to later by running `flame` again. Returns the live connection,
 // or `Unset` if no server became reachable in time.
-private def launchServer[result]()(using Stdio, System, Monitor)(body: Duplex => result)
+private def launchServer[result]()(using Stdio, System, Monitor, Environment)
+  ( body: Duplex => result )
 :   Optional[result] =
 
   safely(System.properties.ethereal.script[Text]()).lay(Unset): executable =>
@@ -691,7 +847,15 @@ private def launchServer[result]()(using Stdio, System, Monitor)(body: Duplex =>
     // Detached, its streams appended to the server log (`Processes.detach`), or discarded for
     // want of one: a forked child would inherit pipes that nobody drains, and a server writing to
     // stdout would eventually block. The log is what says why a server failed to start.
-    val started: Boolean = Processes.detach(List(executable, t"serve-socket"), log = serverLog)
+    //
+    // The server is started with this invocation's developer switches (`Repl.Switches`), each
+    // set as it is here, or to nothing: the child's environment is otherwise the daemon's, whose
+    // switches are those of whoever started the daemon.
+    val switches: List[(Text, Text)] = Repl.Switches.variables.map: name =>
+      (name, summon[Environment].variable(name).or(t""))
+
+    val started: Boolean =
+      Processes.detach(List(executable, t"serve-socket"), environment = switches, log = serverLog)
 
     var result: Optional[result] = Unset
     var waited: Int              = 0
@@ -739,7 +903,7 @@ private def connectSocket
     history: Workspace.HistoryConfig,
     context: ClientContext )
   ( using Stdio, Monitor, Probate, Console, Environment, System )
-:   Exit =
+:   Conversed | ServerUnreachable.type | SeveralServers.type =
 
   // Probe every socket file: a connectable one is live; one that refuses (a crashed or
   // killed server that never cleaned up) is a stale leftover, so delete it. Then attach
@@ -758,7 +922,7 @@ private def connectSocket
 
   live.reverse match
     case Nil =>
-      Out.println(t"Starting a REPL server…")
+      Err.println(t"Starting a REPL server…")
       launchServer()(converse(intent, initial, history, context)(_)).or(failedToLaunch)
 
     case path :: Nil =>
@@ -768,10 +932,10 @@ private def connectSocket
     case paths =>
       report(FlameBolts(FlameBolts.client, 5))(t"Several REPL servers are running:")
 
-      paths.each: (path: Text) => Out.println(t"  $path")
+      paths.each: (path: Text) => Err.println(t"  $path")
 
-      Out.println(t"Stop all but one, or connect to a specific one with 'flame --host localhost'")
-      Exit.Fail(7)
+      Err.println(t"Stop all but one, or connect to a specific one with 'flame --host localhost'")
+      SeveralServers
 
 // Connects the terminal REPL to a flame server on another host over TCP (`flame --host HOST [--port
 // N]`, reaching a server started with `flame listen`), optionally joining a named session with
@@ -786,7 +950,7 @@ private def connectRemote
     history:    Workspace.HistoryConfig,
     context:    ClientContext )
   ( using Stdio, Monitor, Probate, Console, Environment, System )
-:   Exit =
+:   Conversed | ServerUnreachable.type | Tool.UsageError.type =
 
   host.lay(missingHost): hostText =>
     safely(urticose.Port[Tcp](portNumber)).lay(invalidPort(portNumber)): port =>
@@ -808,7 +972,7 @@ private def converse
     context:       ClientContext )
   ( duplex: Duplex )
   ( using Stdio, Monitor, Probate, Console, Environment )
-:   Exit =
+:   Conversed =
 
   // The kitty keyboard protocol makes the terminal report Shift+Enter distinctly, so the
   // editor can submit on it.
@@ -820,20 +984,17 @@ private def converse
   // flowed to, right after the previous result, and never docks to a screen edge.
   given Tui.Block.Anchoring = Tui.Block.Anchoring.Flow
 
-  // The persisted prompt history (see `flame.History`), most recent `limit` entries; a file
-  // already over the limit is trimmed on load, so it cannot grow without bound across sessions.
+  // The persisted prompt history (see `flame.History.open`): the most recent `limit` entries,
+  // from the history the project kept in its repository where this is the first session since.
   val loaded: List[Text] = historyConfig.file.lay(Nil: List[Text]): file =>
-    val all:  List[Text] = flame.History.load(file)
-    val kept: List[Text] = all.keep(historyConfig.limit, Rtl)
-    if all.size > historyConfig.limit then flame.History.replace(file, kept)
-    kept
+    flame.History.open(file, historyConfig.limit, historyConfig.former)
 
   recover:
     case error: Terminal.Error =>
       report(FlameBolts(FlameBolts.client, 6).carrying(error.bolt))
         ( t"The terminal could not be initialised" )
 
-      Exit.Fail(4)
+      TerminalFailed
 
   . protect:
       val frontend: TerminalFrontend =
@@ -861,13 +1022,18 @@ private def converse
       frontend.run(interface.interface)(interface.handle)
       engine.close()
 
-      // `32`: a tool's own statuses are numbered from 32, so that none collides with Pyrocosm's.
-      interface.failure.lay(Exit.Ok): (message: Text) => Exit.Fail(32)
+      // The failure itself was shown where the session would have been (`ReplInterface`).
+      interface.failure.lay[Conversed](Exit.Ok): (message: Text) => SessionFailed
 
 // The `--basic` mode's rendering of a reply: captured output, the `name = value : type` line and
-// the diagnostics, as text the terminal wraps itself.
-private def replyText(reply: Repl.Reply): Text = reply match
-  case Repl.Reply.Ran(_, value, output, tpe, name, diagnostics, _, _, _) =>
+// the diagnostics, as text the terminal wraps itself. What Flame styles, the value's line and the
+// diagnostics, is styled for the streams it is printed through, and so is plain where they are
+// (`ambient` makes them so where the output is not a terminal, or `NO_COLOR` is set); what the
+// line itself printed is passed on as it was written.
+private def replyText(reply: Repl.Reply)(using stdio: Stdio): Text = reply match
+  case Repl.Reply.Ran(_, value, output, tpe, name, diagnostics0, _, _, _) =>
+    val diagnostics: Text = unstyled(diagnostics0)
+
     // The value is shown only when there is one, as `name = value : type`, each part omitted
     // when absent, syntax-coloured like code: the binding name as a binding, `=` and `:` as
     // punctuation, the type in the type colour, and a singleton's widening faint after `<:`.
@@ -887,15 +1053,20 @@ private def replyText(reply: Repl.Reply): Text = reply match
 
             e"${palette.scalaSymbol}(:) ${palette.scalaType}(${each.text})$widened"
 
-        t"${e"$binding$rendered$typed".render(xtermTrueColorTermcap)}\n"
+        val termcap: Termcap = if stdio.termcap.ansi then xtermTrueColorTermcap else stdio.termcap
+        t"${e"$binding$rendered$typed".render(termcap)}\n"
 
     val diag: Text = if diagnostics != t"" then t"$diagnostics\n" else t""
     t"$output$valueLine$diag"
 
-  case Repl.Reply.Threw(_, output, diagnostics, _, _, _) => t"$output$diagnostics\n"
-  case Repl.Reply.Rejected(_, diagnostics, _, _)         => t"$diagnostics\n"
-  case Repl.Reply.Crashed(_, diagnostics, _, _)          => t"$diagnostics\n"
+  case Repl.Reply.Threw(_, output, diagnostics, _, _, _) => t"$output${unstyled(diagnostics)}\n"
+  case Repl.Reply.Rejected(_, diagnostics, _, _)         => t"${unstyled(diagnostics)}\n"
+  case Repl.Reply.Crashed(_, diagnostics, _, _)          => t"${unstyled(diagnostics)}\n"
   case Repl.Reply.Failed(_, message)                     => t"$message\n"
   case _                                                 => t""
+
+// Diagnostics as the streams take them: without their escape sequences where those are plain.
+private def unstyled(diagnostics: Text)(using stdio: Stdio): Text =
+  if stdio.termcap.ansi then diagnostics else SemanticRender.stripAnsi(diagnostics)
 
 private given palette: ScalaSyntaxPalette = SemanticRender.palette

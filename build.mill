@@ -379,8 +379,9 @@ object flame extends Project:
   // The beneficence plugin runs on this module so that its `Suite` lands in the assembly's
   // `META-INF/services/probably.Suite` index, which is how `fume run` (configured by
   // .pyrocosm/fume/config.tel) discovers it. `flame.runTests` is the plain-`java` fallback the shared CI
-  // workflow uses, driving `Tests.invoke` in-process.
-  object test extends Component(core):
+  // workflow uses, driving `Tests.invoke` in-process. It depends on `client` as well as `core`,
+  // for what the suite checks of the command line: the exit statuses, and the configuration.
+  object test extends Component(core, client):
     def mvnDeps = Task:
       settings.testDeps(deps.soundness()) ++ Seq(mvn"dev.propensive:pyrocosm-harness:${deps.pyrocosm()}")
     def scalacPluginMvnDeps = Task(Seq(mvn"dev.propensive:beneficence-plugin:${deps.soundness()}"))

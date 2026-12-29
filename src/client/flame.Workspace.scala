@@ -37,59 +37,71 @@ import soundness.*
 import filesystemBackends.javaBaseFilesystem
 import pyrocosm.Tool
 
-// The per-project configuration: a `.pyrocosm/flame/config.tel` file in the invocation's working
-// directory or the nearest ancestor holding one — resolved upwards exactly like `.git` (and exactly
-// as fume resolves its own `.pyrocosm/fume/config.tel`), so `flame` can be launched from anywhere
-// inside a project. `.pyrocosm` is the project's shared directory, one subdirectory per tool.
-//
-// The file is a TEL document whose keywords mirror the command line, so anything a project wants
-// every session to start with can live here instead of being retyped per launch:
+// What a launch of the REPL is configured with. Every key is a `Setting` (`flame.ui`), read
+// through the cascade every Pyrocosm tool shares: its flag, then the `flame.*` system property,
+// the `FLAME_*` environment variable, the project's `.pyrocosm/flame/config.tel` — in the
+// invocation's working directory or the nearest ancestor holding one, resolved upwards exactly
+// like `.git`, so `flame` can be launched from anywhere inside a project — and the user's
+// `$XDG_CONFIG_HOME/flame/config.tel`. So anything a project, or a user, wants every session to
+// start with can live in a file instead of being retyped per launch:
 //
 //   tel 1.0
 //   set experimental            # a `/set` setting, as `--experimental` would enable it
 //   language captureChecking    # a `/language` feature, as `--captureChecking` would enable it
-//   classpath lib/extra.jar     # a JAR or directory `/classload`ed on startup; a RELATIVE path
-//   classpath out/classes       # resolves against the PROJECT root (the directory holding
-//                               # `.pyrocosm`), wherever `flame` is launched; one entry per line
-//   port 4319                   # `--port`
+//   classpath lib/extra.jar     # a JAR or directory `/classload`ed on startup, one per line
+//   classpath out/classes
+//   listen-port 4319            # `--port`: the TCP port of a REPL server (`flame listen`)
 //   host build.example.com      # `--host`
 //   join shared                 # `--join`: join this session if it exists
 //   create scratch              # `--create`: start a new session with this name
 //   history 1000                # keep up to this many prompt-history entries (default 100)
 //
-// `set`, `language` and `classpath` are ADDITIVE with the flags (a flag and a line naming the same
-// setting enable it once); `port`, `host`, `join` and `create` are defaults a flag overrides (and
-// naming both a `join` and a `create` is an error, exactly as passing both flags is). A file that
-// fails to parse is treated as absent — `flame` never requires one to exist.
+// `listen-port`, `host`, `join`, `create` and `history` are single values, and the first source
+// to give one wins. `set`, `language` and `classpath` are LISTS, and ONE source gives the whole
+// list (`Tool#list`): a flag REPLACES the list a file configures, and the project's file the
+// user's; nothing is merged. On the command line a list is written with `:` between its entries
+// (`--classpath a.jar:b.jar`), and a flag which enables one setting by its name
+// (`--experimental`) counts as the command line's list for its kind.
 //
-// The file is found and parsed by Pyrocosm's `Tool` (`Flame.repoFile`/`repoConfig`), which also
-// reads a bare `serve` from it (or from the user's `~/.config/flame/config.tel`) to keep the web
-// REPL running in the daemon on `port`; since `flame` runs as a daemon, `Tool` caches a parsed file
-// against its modification time and size, so an edit is honoured by the very next launch.
+// A RELATIVE `classpath` entry resolves by where it was written (`Tool.Project#resolve`): one
+// from a configuration file against the PROJECT root, the directory holding `.pyrocosm`,
+// wherever `flame` is launched; one from a flag or a variable against the invocation's working
+// directory. They are made absolute here, since the REPL server that `/classload`s them is a
+// background process with a working directory of its own.
+//
+// `language` is read from the invocation and the project's file only: in the user's own files
+// `language` is the language they read in (which every Pyrocosm tool shares), and never a
+// feature of Scala's.
+//
+// A file is found and parsed by Pyrocosm's `Tool`, which also reads a bare `serve` from it to
+// keep the web REPL running in the daemon; since `flame` runs as a daemon, `Tool` caches a parsed
+// file against its modification time and size, so an edit is honoured by the very next launch. A
+// file which is there and cannot be read as TEL is `unread`, for the launch to refuse: it is a
+// configuration which is not valid, and nothing it was to say would otherwise be done.
 object Workspace:
   case class Config
-    ( sets:      List[Text] = Nil,
-      languages: List[Text] = Nil,
-      classpath: List[Text] = Nil,
-      port:      Optional[Int]  = Unset,
-      host:      Optional[Text] = Unset,
-      join:      Optional[Text] = Unset,
-      create:    Optional[Text] = Unset,
-      history:   Optional[Int]  = Unset )
+    ( sets:      Optional[Tool.Sourced[List[Text]]],
+      languages: Optional[Tool.Sourced[List[Text]]],
+      classpath: List[Text],
+      host:      Optional[Text],
+      join:      Optional[Tool.Sourced[Text]],
+      create:    Optional[Tool.Sourced[Text]],
+      history:   HistoryConfig,
+      unread:    Optional[Text] )
 
-  val empty: Config = Config()
+  // The prompt-history configuration: the `file` the project's history is kept in, under Flame's
+  // state for the project (`Tool#projectState`) and so outside the repository; the entry `limit`
+  // (the `history` setting, or 100); and the `former` file, `.pyrocosm/flame/history` in the
+  // repository, where one is left from when history was kept there, to be read once (see
+  // `flame.History.open`). `file` is `Unset`, and history is not persisted, only where the
+  // environment names no home for state.
+  case class HistoryConfig(file: Optional[Text], limit: Int, former: Optional[Text])
 
-  // The prompt-history configuration governing `directory`: the `history` FILE (only when a
-  // `.pyrocosm/flame` directory already exists at or above `directory` — flame never creates it),
-  // and the entry `limit` (the config's `history` value, or 100). `flame` appends to and loads from
-  // the file (see `flame.History`); when there is no such directory, history is not persisted.
-  case class HistoryConfig(file: Optional[Text], limit: Int)
+  val defaultHistory: Int = 100
 
-  // The `.pyrocosm/flame/history` path if a `.pyrocosm/flame` directory exists at or above
-  // `directory`, resolved upwards exactly as `Flame.repoFile` finds `config.tel` — but for the
-  // DIRECTORY, which is a different thing: the history FILE need not exist yet, and the directory
-  // need hold no `config.tel` (its presence alone is how a project opts into history persistence).
-  def historyPath(directory: Text): Optional[Text] =
+  // The `.pyrocosm/flame/history` file at or above `directory`, where there is one: the nearest
+  // `.pyrocosm/flame` directory is sought upwards, as it was when the history was kept in it.
+  def formerHistory(directory: Text): Optional[Text] =
     safely:
       val start: Path on Linux = directory.as[Path on Linux]
 
@@ -97,30 +109,56 @@ object Workspace:
       . map: dir => dir / Name[Linux](t".pyrocosm") / Name[Linux](t"flame")
       . filter(_.existent())
       . head
-      . let: dir => (dir / Name[Linux](t"history")).encode
+      . let: dir => dir / Name[Linux](t"history")
+      . let: file => if file.existent() then file.encode else Unset
 
-  // The history configuration for `directory`, combining the resolved file path with the config's
-  // entry limit (default 100).
-  def historyConfig(directory: Text): HistoryConfig =
-    HistoryConfig(historyPath(directory), config(directory).history.or(100))
+  // Where the history of the project at `root` is kept: `history` in Flame's state for it.
+  def historyFile(root: Text)(using Environment): Optional[Text] =
+    Flame.projectState(root).let: directory =>
+      safely(directory / Name[Linux](t"history")).let(_.encode)
 
-  // The configuration governing `directory`: `empty` when there is no (readable) file. Relative
-  // `classpath` entries are made absolute here — against the project root, three levels above the
-  // file (`<root>/.pyrocosm/flame/config.tel`) — since the REPL server that `/classload`s them is a
-  // background daemon with a working directory of its own.
-  def config(directory: Text): Config =
+  // A configuration file which exists and yet gave no document: it could not be read as TEL.
+  private def unread(file: Optional[Path on Linux], document: Optional[Tel]): Optional[Text] =
+    file.let: file =>
+      if document.absent && safely(file.existent()).or(false) then file.encode else Unset
+
+  // The configuration of a launch from `directory`. Reading a setting is what registers its
+  // flag, for tab-completion and the manpage, so this is called outside `execute`, and only by
+  // the command whose flags they are.
+  def config(directory: Text, sessions: Text is Discoverable)
+    ( using Cli, Interpreter, Environment, Configurator )
+  :   Config =
+
     val project: Tool.Project = Flame.project(directory)
+    def scalar(setting: Setting of Text): Optional[Text] = Tool.settingValue(setting)
 
-    project.config.lay(empty): tel =>
-      def atoms(keyword: Text): List[Text] = Tool.atoms(tel, keyword)
-      def absolute(entry: Text): Text = project.resolve(entry).encode
+    val languages: Optional[Tool.Sourced[List[Text]]] =
+      Flame.list(ui.Language).let: listed =>
+        if listed.origin == Tool.Origin.User then Unset else listed
 
-      Config
-        ( sets      = atoms(t"set"),
-          languages = atoms(t"language"),
-          classpath = atoms(t"classpath").map(absolute),
-          port      = atoms(t"port").head.let { (text: Text) => safely(text.as[Int]) },
-          host      = atoms(t"host").head,
-          join      = atoms(t"join").head,
-          create    = atoms(t"create").head,
-          history   = atoms(t"history").head.let { (text: Text) => safely(text.as[Int]) } )
+    val unreadable: Optional[Text] =
+      unread(project.file, project.config).or(unread(Flame.userFile, Flame.userConfig))
+
+    Config
+      ( sets      = Flame.list(ui.Set),
+        languages = languages,
+        classpath = Flame.paths(ui.Classpath, project).map(_.encode),
+        host      = scalar(ui.Host),
+        join      = Flame.sourced(ui.Join, sessions),
+        create    = Flame.sourced(ui.Create),
+        history   =
+          HistoryConfig
+            ( historyFile(project.root.encode),
+              scalar(ui.History).let { (text: Text) => safely(text.as[Int]) }.or(defaultHistory),
+              formerHistory(directory) ),
+        unread    = unreadable )
+
+  // The entries of a list a launch starts with, given those the command line enables by their
+  // own flags (`named`, as `--experimental` is) and the list as the cascade gives it: the flags
+  // are the command line's, with whatever else it lists, and so replace a list from a file;
+  // without them the list is whichever source gave it. Each entry once.
+  def chosen(named: List[Text], listed: Optional[Tool.Sourced[List[Text]]]): List[Text] =
+    val invoked: List[Text] = listed.lay(Nil: List[Text]): listed =>
+      if listed.origin == Tool.Origin.Invocation then listed.value else Nil
+
+    if named.nil then listed.lay(Nil: List[Text])(_.value).distinct else (named + invoked).distinct

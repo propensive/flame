@@ -94,8 +94,11 @@ object Sessions:
 // connection opens is then warmed up in the background (see `Repl#prime`), its progress pushed as
 // `Reply.Warming`; and a line that fails for want of a given is rejected at once, the advice on it
 // following as a `Reply.Advised` (see `Repl#react`) instead of holding the rejection up.
+// `switches` are the developer switches every session it opens is given (`Repl.Switches`).
 class Sessions[version <: Scalac.Versions]
-  ( render: Repl.Rendering = Repl.Rendering.Inspect, frontend: Boolean = false )
+  ( render:   Repl.Rendering = Repl.Rendering.Inspect,
+    frontend: Boolean        = false,
+    switches: Repl.Switches  = Repl.Switches.process )
   ( using scalac:      Scalac[version, Toolchain.Universe.Classfile],
           classloader: Classloader,
           temporary:   TemporaryDirectory ):
@@ -140,7 +143,7 @@ class Sessions[version <: Scalac.Versions]
           while taken.has(t"$base$n") do n += 1
           t"$base$n"
 
-      val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, render)
+      val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, render, switches)
       registry(_.put(name, repl))
       anonymous(_.put(name, true))
       name
@@ -170,7 +173,7 @@ class Sessions[version <: Scalac.Versions]
     lock:
       if registry(_.holds(name)) then false
       else
-        val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, render)
+        val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, render, switches)
         registry(_.put(name, repl))
         true
 

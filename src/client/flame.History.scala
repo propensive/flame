@@ -35,13 +35,15 @@ package flame
 import soundness.*
 
 // The persistent prompt history for a project: the lines submitted at the REPL, stored as a
-// sequence of length-prefixed BinTEL `Repl.HistoryEntry` frames in `.pyrocosm/flame/history` (see
-// `Workspace.historyPath`). One record is APPENDED per submission — cheap, and crash-safe, since a
+// sequence of length-prefixed BinTEL `Repl.HistoryEntry` frames in the `history` file of Flame's
+// state for the project (see `Workspace.historyFile`), which is outside the repository. One
+// record is APPENDED per submission — cheap, and crash-safe, since a
 // half-written trailing frame is simply ignored on read — and the log is COMPACTED (rewritten) to
 // the most recent `limit` entries once it is full, so it stays append-mostly yet never exceeds it.
 // Loaded and prepended to the in-memory command history at startup, so the arrow keys walk up into
 // earlier sessions.
 object History:
+  import dysasymptotics.linearSize
   import filesystemBackends.javaBaseFilesystem
 
   // Every entry in `file`, oldest first; empty when the file is absent or unreadable. A trailing
@@ -67,8 +69,21 @@ object History:
 
     . or(Nil)
 
-  // Appends one framed `HistoryEntry` record to `file` (created if absent). Best-effort: a failure
-  // to persist a line never disrupts the session.
+  // The history a session starts with: the most recent `limit` entries of `file`, which is
+  // rewritten to hold just those if it held more, so that it cannot grow without bound across
+  // sessions. Where `file` does not exist yet and a `former` one does (the history a project kept
+  // in its repository, as `.pyrocosm/flame/history`), the former one's entries are taken, and
+  // written to `file`: so it is read ONCE, nobody loses their history to the move, and it is left
+  // where it was, for its owner to delete.
+  def open(file: Text, limit: Int, former: Optional[Text] = Unset): List[Text] =
+    val moving: Boolean = former.present && !safely(file.as[Path on Linux].existent()).or(true)
+    val all:    List[Text] = if moving then former.lay(Nil: List[Text])(load(_)) else load(file)
+    val kept:   List[Text] = all.keep(limit, Rtl)
+    if moving || all.size > limit then replace(file, kept)
+    kept
+
+  // Appends one framed `HistoryEntry` record to `file` (created if absent, with the directories
+  // above it). Best-effort: a failure to persist a line never disrupts the session.
   def append(file: Text, line: Text): Unit = write(file, List(line), appending = true)
 
   // Rewrites `file` to hold exactly `lines` (used to compact the log). Best-effort.
@@ -78,6 +93,10 @@ object History:
     safely:
       val path: Path on Linux = file.as[Path on Linux]
       val records: Chain[Data] = Chain(lines.map { line => frame(line) }*)
+
+      // The state directory of a project is made by the first line written into it.
+      path.parent.let: directory =>
+        if !directory.existent() then directory.create[Directory](CreateFlag.Parents)
 
       // `Eof(path)` is galilei's append mode: the same file, opened positioned at its end.
       // `Create` as well, since the first line of a session appends to a file that does not exist
