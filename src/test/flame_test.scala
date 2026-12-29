@@ -3400,6 +3400,17 @@ object Tests extends Suite(m"Flame Tests"):
           case Repl.Reply.Ran(_, value, _, _, _, _, _, _, _) => value.lay(false)(_.contains(t"42"))
           case _                                             => false
 
+    suite(m"Command line"):
+      test(m"every status of Flame's own is in 32–99, and no two are the same"):
+        pyrocosm.Harness.statuses(statuses)
+
+      . assert(_ == Nil)
+
+      test(m"Flame declares the six statuses its commands end with"):
+        statuses.map(_.code)
+
+      . assert(_ == List(32, 33, 34, 35, 36, 37))
+
     suite(m"REPL block captures outside references"):
       given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
 
