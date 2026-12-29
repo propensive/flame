@@ -43,15 +43,13 @@ import scala.caps
 // is `profanity.Interrupt` as of Soundness 0.64 (`Signal` was its former name).
 import soundness.*
 import classloaders.threadContextClassloader
-import escapade.Faint
-import escapade.Italic
 import filesystemBackends.javaBaseFilesystem
 import filesystemOptions.deleteOnlyEmpty
 import internetAccess.online
 import interpreters.posixInterpreter
 import logging.silentLogging
 import probates.cancelProbate
-import pyrocosm.TerminalFrontend
+import pyrocosm.{Block, Manner, TerminalFrontend, TerminalRenderer}
 // `soundness.*` also exports an unrelated `Tool` (anthology's, since flame's classpath has the
 // compiler driver), so Pyrocosm's tool descriptor is named explicitly: an explicit import beats
 // the wildcard. Its extension methods (`standard`, `version`, `repoFile`, …) are top-level in the
@@ -60,7 +58,6 @@ import pyrocosm.{Ports, Processes, Runtimes, Tool, WebService, ambient, operands
 import socketBackends.javaBaseSockets
 import systems.javaBaseSystem
 import temporaryDirectories.systemTemporaryDirectory
-import termcapDefinitions.xtermTrueColorTermcap
 import textMetrics.wideCharacterWidthMetric
 import threads.platformThreads
 
@@ -311,9 +308,11 @@ private def liveSessionNames(): List[Text] =
 // What a launch of the terminal REPL asks for: every flag and setting it takes, read once, with
 // the options it does not take (`strays`) and whether it was given an operand, which it has none
 // of (`extra`); either makes the command line one which is not understood. `unread` is a
-// configuration file which is there and is not TEL (see `Workspace`).
+// configuration file which is there and is not TEL (see `Workspace`). `terse` is the flag every
+// tool has for a report in plain lines, which `--basic` prints its replies as.
 private case class Launch
   ( basic:    Boolean,
+    terse:    Boolean,
     host:     Optional[Text],
     port:     Tool.Ported,
     intent:   SessionIntent,
@@ -327,8 +326,8 @@ private case class Launch
 
 // How the terminal REPL is launched with options, for a command line which is not understood.
 private val launchSynopsis: Text =
-  t"flame [--basic] [--host <host>] [--port <port>] [--join <name> | --create <name>] " +
-    t"[--<setting>...]"
+  t"flame [--basic [--terse]] [--host <host>] [--port <port>] " +
+    t"[--join <name> | --create <name>] [--<setting>...]"
 
 // Whether a command line is the REPL's: bare, or led by a flag, which belongs to the bare action.
 private def replInvoked(arguments: List[Argument]): Boolean =
@@ -358,6 +357,7 @@ private def launch(arguments: List[Argument])
 
   val settings: List[Text]    = startupCommands(flaggedSettings, workspace)
   val basic:    Boolean       = ui.Basic().present
+  val terse:    Boolean       = Tool.terse
   val port:     Tool.Ported   = Flame.port(ui.ListenPort)
   val intent:   SessionIntent = sessionIntent(arguments, workspace.join, workspace.create)
 
@@ -367,13 +367,17 @@ private def launch(arguments: List[Argument])
     List(ui.Host, listen, ui.Join, ui.Create, ui.History, ui.Set, ui.Language, ui.Classpath)
 
   val services: List[Flag | Setting] = Flame.serviceSettings
-  val standard: List[Flag | Setting] = List(ui.Basic, Tool.ui.Version, Tool.ui.HelpFlag)
+
+  val standard: List[Flag | Setting] =
+    List(ui.Basic, Tool.ui.Terse, Tool.ui.Version, Tool.ui.HelpFlag)
+
   val named: List[Flag | Setting] = settingFlags.map(_(1))
   val valued: List[Flag | Setting] = own + services
   val accepted: List[Flag | Setting] = valued + standard + named
 
   Launch
     ( basic,
+      terse,
       workspace.host,
       port,
       intent,
@@ -489,7 +493,7 @@ private def start(asked: Launch, context: ClientContext)
   ( using Stdio, Monitor, Probate, Console, Environment, System, Resident )
 :   Launched =
 
-  if asked.basic then basicRepl(asked.settings) else asked.intent match
+  if asked.basic then basicRepl(asked.settings, asked.terse) else asked.intent match
     case SessionIntent.Invalid(bolt, message, filed) =>
       if filed then misconfigured(bolt, message) else sessionArgError(bolt, message)
 
@@ -547,21 +551,24 @@ private def serve(portNumber: Int)(using Stdio, Monitor, Probate, System, Enviro
 // line editor, no completion, no async. It reads one line at a time from the (daemon-forwarded)
 // stdin, accumulating lines while the buffer is still a syntactically-incomplete prefix (so a
 // multi-line definition can be entered — the `| ` continuation prompt), then evaluates each
-// complete submission in-process with `Repl.react` (which is inherently synchronous) and prints the
-// same plain-text block the terminal front-end shows below a line (`replyText`). The engine renders
-// in `Rendering.Inspect` (teletype/text) mode by default. `--set`/`--language` startup settings are
-// applied first; `/quit` (or Ctrl+D / EOF) ends the session. `async` has no effect here (every
-// submission runs synchronously), so `/set async` is intercepted with a short notice.
-private def basicRepl(settings: List[Text])
+// complete submission in-process with `Repl.react` (which is inherently synchronous) and prints
+// the reply's blocks, the same the terminal front-end shows below a line, as every tool prints a
+// report (`replied`). `--set`/`--language` startup settings are applied first; `/quit` (or Ctrl+D
+// / EOF) ends the session. `async` has no effect here (every submission runs synchronously), so
+// `/set async` is intercepted with a short notice.
+private def basicRepl(settings: List[Text], terse: Boolean)
   ( using Stdio, Monitor, Probate, System, Resident, Environment )
 :   Exit =
 
   given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
   given Classloader = serverClassloader
 
-  // The developer switches are this invocation's (`Repl.Switches`), not the daemon's.
+  // The developer switches are this invocation's (`Repl.Switches`), not the daemon's. What a
+  // line prints keeps its escape sequences where the streams it is printed through take them,
+  // which `ambient` has settled: not where the output is not a terminal, or `NO_COLOR` is set.
   val switches: Repl.Switches = Repl.Switches.of(summon[Environment])
-  val repl: Repl[3.9] = Repl.make[3.9](Repl.Prelude.empty, switches = switches)
+  val rendering: Repl.Rendering = Repl.Rendering.Exhibit(summon[Stdio].termcap.ansi)
+  val repl: Repl[3.9] = Repl.make[3.9](Repl.Prelude.empty, rendering, switches)
   repl.prime()
 
   // A `BufferedReader` over the `Stdio`'s own input: turbulence reads bytes and characters, but
@@ -576,9 +583,13 @@ private def basicRepl(settings: List[Text])
     Out.print(text)
     summon[Stdio].out.flush()
 
+  // How a reply is printed: richly at a terminal, and in plain lines where the output is not
+  // one, or `--terse` asks (`Manner.detect`).
+  val manner: Manner = Manner.detect(terse)
+
   def submit(code: Text): Unit =
     id += 1
-    Out.print(replyText(repl.react(id, code)))
+    replied(repl.react(id, code), manner)
 
   // Ask the Ethereal launcher for a COOKED (canonical) terminal for the whole session, so the
   // terminal driver itself provides character echo and line editing (Backspace, kill-line, …) — the
@@ -625,6 +636,39 @@ private def basicRepl(settings: List[Text])
           running = false
 
   Exit.Ok
+
+// Prints a reply of the `--basic` mode: its blocks, as every tool prints a report
+// (`Tool#report`), which is richly, in Flame's colours, at a terminal, and plainly, a line for
+// each diagnostic, in a terse manner; with the compiler's diagnostics on standard error, and
+// everything else (the result, a stack trace, what the engine says) on standard output. What the
+// line itself printed is not a report's: it is passed on as it was written, to the stream it
+// was written to. A reply which is only a failure to answer has no blocks, and is its message.
+private def replied(reply: Repl.Reply, manner: Manner)(using Stdio, Environment): Unit =
+  // What a renderer draws with, as every tool has it, the gauges in the theme's colours.
+  import pyrocosm.standardRendering.{gaugePalette, tableStyle}
+  given theme: pyrocosm.TerminalTheme = FlameTheme
+  val renderer: TerminalRenderer = TerminalRenderer(theme)
+
+  // The blocks between one run of the line's output and the next are reported together,
+  // in their order.
+  def report(blocks: List[Block]): Unit =
+    if !blocks.nil then Flame.report(blocks.reverse, manner, renderer)
+
+  reply match
+    case Repl.Reply.Failed(_, message) => Err.println(message)
+
+    case reply =>
+      val last: List[Block] = Blocks.of(reply).fold(Nil: List[Block]): (held, block) =>
+        block match
+          case Block.Output(text, error, _) =>
+            report(held)
+            if error then Err.print(text) else Out.print(text)
+            Nil
+
+          case block =>
+            block :: held
+
+      report(last)
 
 // The directory holding per-process REPL sockets, and this process's socket file.
 // UNIX domain sockets are a Unix-only feature, so the directory follows
@@ -975,7 +1019,9 @@ private def converse
   // editor can submit on it.
   import terminalFeatures.kittyKeyboardFeature
   import tableStyles.thickTableStyle
-  import palettes.solarizedDarkGaugePalette
+
+  // The gauges are drawn in the theme's own colours.
+  given Gaugeable.Palette = FlameTheme.gaugePalette
 
   // The inline block renders relative to the cursor, so each prompt appears where output has
   // flowed to, right after the previous result, and never docks to a screen edge.
@@ -1021,49 +1067,3 @@ private def converse
 
       // The failure itself was shown where the session would have been (`ReplInterface`).
       interface.failure.lay[Conversed](Exit.Ok): (message: Text) => SessionFailed
-
-// The `--basic` mode's rendering of a reply: captured output, the `name = value : type` line and
-// the diagnostics, as text the terminal wraps itself. What Flame styles, the value's line and the
-// diagnostics, is styled for the streams it is printed through, and so is plain where they are
-// (`ambient` makes them so where the output is not a terminal, or `NO_COLOR` is set); what the
-// line itself printed is passed on as it was written.
-private def replyText(reply: Repl.Reply)(using stdio: Stdio): Text = reply match
-  case Repl.Reply.Ran(_, value, output, tpe, name, diagnostics0, _, _, _) =>
-    val diagnostics: Text = unstyled(diagnostics0)
-
-    // The value is shown only when there is one, as `name = value : type`, each part omitted
-    // when absent, syntax-coloured like code: the binding name as a binding, `=` and `:` as
-    // punctuation, the type in the type colour, and a singleton's widening faint after `<:`.
-    val valueLine: Text =
-      val rendered: Text = value.or(t"")
-
-      if rendered == t"" then t"" else
-        val binding: Teletype =
-          name.lay(e""): each =>
-            e"$Italic(${palette.scalaTerm}($each)) ${palette.scalaParenthesis}(=) "
-
-        val typed: Teletype =
-          tpe.lay(e""): each =>
-            val widened: Teletype =
-              each.base.lay(e""): base =>
-                e" $Faint(${palette.scalaSymbol}(<:) ${palette.scalaType}($base))"
-
-            e"${palette.scalaSymbol}(:) ${palette.scalaType}(${each.text})$widened"
-
-        val termcap: Termcap = if stdio.termcap.ansi then xtermTrueColorTermcap else stdio.termcap
-        t"${e"$binding$rendered$typed".render(termcap)}\n"
-
-    val diag: Text = if diagnostics != t"" then t"$diagnostics\n" else t""
-    t"$output$valueLine$diag"
-
-  case Repl.Reply.Threw(_, output, diagnostics, _, _, _) => t"$output${unstyled(diagnostics)}\n"
-  case Repl.Reply.Rejected(_, diagnostics, _, _)         => t"${unstyled(diagnostics)}\n"
-  case Repl.Reply.Crashed(_, diagnostics, _, _)          => t"${unstyled(diagnostics)}\n"
-  case Repl.Reply.Failed(_, message)                     => t"$message\n"
-  case _                                                 => t""
-
-// Diagnostics as the streams take them: without their escape sequences where those are plain.
-private def unstyled(diagnostics: Text)(using stdio: Stdio): Text =
-  if stdio.termcap.ansi then diagnostics else SemanticRender.stripAnsi(diagnostics)
-
-private given palette: ScalaSyntaxPalette = SemanticRender.palette

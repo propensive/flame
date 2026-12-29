@@ -410,10 +410,11 @@ object Repl:
   // A reply to a connected client, echoing the request's `id`. `highlight` is the
   // Harlequin tokenization of the submitted line. Serialized as JSON with a `kind`
   // discriminator.
-  // `blocks`, under `Rendering.Exhibit`, is the reply's content as Pyrocosm blocks: a TEL
-  // document of a `Block.Group`, since the model anchors TEL codecs and BinTEL's structural
-  // derivation would need binary codecs for every type the model reaches (`Blocks.encode`
-  // and `Blocks.decode`). Empty under the text renderings.
+  // `blocks` is the reply's content as Pyrocosm blocks: a TEL document of a `Block.Group`,
+  // since the model anchors TEL codecs and BinTEL's structural derivation would need binary
+  // codecs for every type the model reaches (`Blocks.encode` and `Blocks.decode`). The blocks
+  // are the whole of what a reply shows, for every front-end, so `value` and `diagnostics`,
+  // which once held the same as text, are left empty (`Blocks.parts` tells the blocks apart).
   enum Reply:
     // `language` is `classify`'s verdict: the code reads as natural language rather than Scala,
     // so the front-end may route it to an assistant instead of submitting it for evaluation.
@@ -1541,15 +1542,18 @@ object Repl:
   // fidelity.
   case class Prelude(imports: List[String], seedTasty: List[String])
 
-  // How a result value is rendered for display. `Inspect` (the default, `--basic` and the REST
-  // API) uses spectacular's `Inspectable` to produce teletype text; `Exhibit` uses Pyrocosm's
-  // `Presentable` cascade to produce the model's blocks, for either medium, with `ansi` saying
-  // whether captured output may carry ANSI sequences (yes for a terminal, no for a web page).
-  // Both render INSIDE the compiled wrapper (where the value's static type is known) and stash
-  // the resulting `Text` via `ReplBridge`, so the choice only changes the rendering call emitted
-  // into the wrapper.
+  // Declared before its enum, which the style asks of a companion.
+  object Rendering:
+    // With no escape sequences in what a line prints, for whoever does not say.
+    val plain: Rendering = Exhibit(ansi = false)
+
+  // How a result is rendered for display: as the model's blocks, by Pyrocosm's `Presentable`
+  // cascade, for every medium, each front-end drawing them in its own way (the terminal's and
+  // the web's as they are, `--basic` and the REST API through Pyrocosm's terminal renderer).
+  // `ansi` says whether captured output may carry ANSI sequences: yes for a terminal, no for a
+  // web page or a stream which is not a terminal. A value is rendered INSIDE the compiled
+  // wrapper (where its static type is known) and stashed as `Text` via `ReplBridge`.
   enum Rendering:
-    case Inspect
     case Exhibit(ansi: Boolean)
 
   // ── Missing-given advice ─────────────────────────────────────────────────────────────────────
@@ -1690,7 +1694,7 @@ object Repl:
 
   def make[version <: Scalac.Versions]
     ( prelude:  Repl.Prelude,
-      render:   Repl.Rendering = Repl.Rendering.Inspect,
+      render:   Repl.Rendering = Repl.Rendering.plain,
       switches: Repl.Switches  = Repl.Switches.process )
     ( using Scalac[version, Toolchain.Universe.Classfile], Classloader, TemporaryDirectory )
   :   Repl[version] =
@@ -1708,7 +1712,7 @@ object Repl:
 class Repl[version <: Scalac.Versions]
   ( layout:   Repl.Layout    = Repl.Layout.Standard(),
     prelude:  Repl.Prelude   = Repl.Prelude.empty,
-    render:   Repl.Rendering = Repl.Rendering.Inspect,
+    render:   Repl.Rendering = Repl.Rendering.plain,
     switches: Repl.Switches  = Repl.Switches.process )
   ( using scalac:      Scalac[version, Toolchain.Universe.Classfile],
           classloader: Classloader,
@@ -1782,7 +1786,7 @@ class Repl[version <: Scalac.Versions]
   // the compiler mutex) could enter the reifier at once. They did: two threads completing the same
   // package scope concurrently corrupted a scope's hash chain, and a `lookupEntry` then walked it
   // forever — a session that "hung on `Out`" with a thread at 100% CPU allocating nothing. The
-  // monitor is reentrant, so `renderDiagnostics` may take it and then call `semanticImports`.
+  // monitor is reentrant, so a reply's rendering may take it and then call `semanticImports`.
   private val reifierLock: Mutex = Mutex()
 
   @scala.caps.unsafe.untrackedCaptures
@@ -2230,28 +2234,6 @@ class Repl[version <: Scalac.Versions]
       ( renderType(result.precise),
         if result.widened == result.precise then Unset else renderType(result.widened),
         Repl.typeNames(List(result.precise, result.widened)) )
-
-  // Renders `notices` to the reply's diagnostics string, re-rendering the types embedded in error
-  // messages through stenography when the compiler supplied semantic markup
-  // (`-Zsemantic-diagnostics`); otherwise the plain messages. Types are abbreviated against the
-  // session's imports (`semanticImports`) so they read as the user wrote them. The output targets
-  // THIS session's front-end (`render`): coloured ANSI for `Inspect`. The (expensive) reifier is
-  // built only when some notice actually carries markup — and when it is, the imports are resolved
-  // through it (`Reifier#imports`, Soundness #1959), which extends the direct imports with the
-  // targets of the `export` aliases in every wildcard-imported scope, so a type reached through a
-  // prelude's export (`jacinta.Json` under `import soundness.*`) renders by its leaf name, as the
-  // user would write it.
-  private def renderDiagnostics(notices: List[Notice])(using System): Text = reifierLock:
-    if notices.nil then t"" else
-      val reifier: Optional[delicious.Reifier] =
-        if notices.exists { (notice: Notice) => notice.markup.present } then semanticReifier
-        else Unset
-
-      // `semanticImports` has already resolved the wildcard scopes' exports (it used to be resolved
-      // AGAIN here, for every designator, on every diagnostic).
-      given Syntax.Imports = semanticImports
-
-      SemanticRender.render(notices, reifier)
 
   // The compiler to use for the next line: the session's `Scalac` plus the flag of every setting
   // the user has switched on (`/set <name>`). `Scalac.Option` is contravariant in its version, so
@@ -3199,7 +3181,7 @@ class Repl[version <: Scalac.Versions]
               // web.
               val termcap: Termcap = render match
                 case Repl.Rendering.Exhibit(false) => termcapDefinitions.basicTermcap
-                case _                             => termcapDefinitions.xterm256Termcap
+                case Repl.Rendering.Exhibit(true)  => termcapDefinitions.xterm256Termcap
 
               ReplStdio.withTermcap(termcap):
                 Diversions.threaded(out, err):
@@ -3316,9 +3298,8 @@ class Repl[version <: Scalac.Versions]
 
   // The two lines that render the value bound to `ref` and stash the rendering under `key` for
   // the outcome: an `@experimental` initializer (experimental mode is enabled just here, since
-  // spectacular `inspect` is `@experimental`, so the line compiles even when the session is not
-  // in experimental mode) whose body renders per the session's `render` mode: `Inspect` uses
-  // `.inspect` (teletype text), `Exhibit` uses `flame.ExhibitRender.render` (the `Presentable`
+  // the exhibit's instances may be `@experimental`, so the line compiles even when the session
+  // is not in experimental mode) whose body is `flame.ExhibitRender.render` (the `Presentable`
   // cascade, to the model's blocks). The rendering runs INSIDE the wrapper, where `ref`'s static
   // type is known.
   //
@@ -3328,14 +3309,10 @@ class Repl[version <: Scalac.Versions]
   // not be seen, and an import at file scope would name `@experimental` definitions in a line
   // compiled without the flag. In lexical scope they outrank `Presentable`'s own fallback.
   private def renderInto(ref: Text, key: Text): List[Text] =
-    val put: Text = render match
-      case Repl.Rendering.Inspect =>
-        t"flame.ReplBridge.put(${session.toString.tt}L, \"$key\", flame.InspectRender.render($ref))"
-
-      case Repl.Rendering.Exhibit(_) =>
-        val media: Text = t"import pyrocosm.{daubPresentable, rasterPresentable, svgPresentable}; "
-        val id: Text = session.toString.tt
-        t"${media}flame.ReplBridge.put(${id}L, \"$key\", flame.ExhibitRender.render($ref))"
+    val media: Text = t"import pyrocosm.{daubPresentable, rasterPresentable, svgPresentable}; "
+    val id: Text = session.toString.tt
+    val shown: Text = t"flame.ExhibitRender.render($ref)"
+    val put: Text = t"${media}flame.ReplBridge.put(${id}L, \"$key\", $shown)"
 
     List
       ( t"@scala.annotation.experimental private val ${ref}_shown: scala.Unit =",
@@ -3361,11 +3338,10 @@ class Repl[version <: Scalac.Versions]
 
   // The probe object body for `/tasty <expr>`: it reflects `<expr>`'s typed AST with hyperbole's
   // `syntax` macro (which runs at compile time and reifies the tree WITHOUT evaluating `<expr>`)
-  // and renders it via `flame.TastyRender` — under `Exhibit` as a tree block, stashed under `key`
-  // through `ReplBridge` as a result's exhibit is (see `renderInto`), so the outcome carries it as
-  // its value; under `Inspect` as a coloured ANSI table, printed, so the render is captured as the
-  // line's `output`. Wrapped by `layout.wrap`, it sits inside the numbered object with the
-  // history imports, so `<expr>` sees the session's prior imports and definitions.
+  // and renders it via `flame.TastyRender` as a tree block, stashed under `key` through
+  // `ReplBridge` as a result's exhibit is (see `renderInto`), so the outcome carries it as its
+  // value. Wrapped by `layout.wrap`, it sits inside the numbered object with the history
+  // imports, so `<expr>` sees the session's prior imports and definitions.
   // The `val` is `@experimental` because hyperbole (`Introspect`/`internal`) is itself experimental
   // (built with `genericNumberLiterals`); the annotation enables experimental mode for its
   // initializer, so no session-wide `/set experimental` is needed — exactly as `expressionCode`
@@ -3373,13 +3349,8 @@ class Repl[version <: Scalac.Versions]
   private def tastyProbe(expr: Text, key: Text): Text =
     val tree: Text = t"hyperbole.Introspect.syntax(false)($expr)"
 
-    val body: Text = render match
-      case Repl.Rendering.Inspect =>
-        t"scala.Predef.print(flame.TastyRender.render($tree))"
-
-      case Repl.Rendering.Exhibit(_) =>
-        val id: Text = session.toString.tt
-        t"flame.ReplBridge.put(${id}L, \"$key\", flame.TastyRender.blocks($tree))"
+    val id: Text = session.toString.tt
+    val body: Text = t"flame.ReplBridge.put(${id}L, \"$key\", flame.TastyRender.blocks($tree))"
 
     List
       ( t"@scala.annotation.experimental private val tastyRendered: scala.Unit =",
@@ -3407,8 +3378,8 @@ class Repl[version <: Scalac.Versions]
   // `/bytecode def fib(n: Int): Int = if n < 2 then n else fib(n - 1) + fib(n - 2)`. Unlike
   // `/tasty`, this is a pure COMPILE (no macro, no run): the code is compiled into a throwaway
   // wrapper object in the session scope, then `flame.BytecodeRender` reads that class's bytes back
-  // through the REPL's classloader (never loading the class) and renders each method — under
-  // `Exhibit` as blocks, carried as the outcome's value; under `Inspect` as ANSI text. An expression
+  // through the REPL's classloader (never loading the class) and renders each method as blocks,
+  // carried as the outcome's value. An expression
   // is wrapped in a method first (so it becomes disassemblable code); a definition that cannot be a
   // method's RHS is then compiled directly. The wrapper is neither run nor added to `history`, so
   // it does not pollute the session — only `index` advances, to keep the object name unique.
@@ -3439,18 +3410,8 @@ class Repl[version <: Scalac.Versions]
             val resource: Text = t"$name$$.class"
             val none: Outcome = Outcome.Ran(Nil, Unset, t"No bytecode was produced\n")
 
-            render match
-              case Repl.Rendering.Exhibit(_) =>
-                BytecodeRender.blocks(resource)(using loader).lay(none): (block: Block) =>
-                  Outcome.Ran(Nil, ExhibitRender.encode(block), t"")
-
-              case Repl.Rendering.Inspect =>
-                BytecodeRender.render(resource)(using loader) match
-                  case rendered: Text if rendered.trim != t"" =>
-                    Outcome.Ran(Nil, Unset, t"$rendered\n")
-
-                  case _ =>
-                    none
+            BytecodeRender.blocks(resource)(using loader).lay(none): (block: Block) =>
+              Outcome.Ran(Nil, ExhibitRender.encode(block), t"")
 
           case Compiler.Result.Crash(trace) => Outcome.Crashed(notices, trace)
           case Compiler.Result.Failure      => Outcome.Rejected(notices)
@@ -3597,7 +3558,8 @@ class Repl[version <: Scalac.Versions]
           // `valDefinition`, which does NOT suppress, so its binding is still confirmed (`x = () :
           // scala.Unit`), matching the Scala REPL's `val x: Unit = ()`.
           val unit: Boolean =
-            tpe.let(_.text == t"scala.Unit").or(false) || ran.value.let(_ == t"()").or(false)
+            tpe.let(_.text == t"scala.Unit").or(false) ||
+              ran.value.let(ExhibitRender.unit(_)).or(false)
 
           if unit then ran.copy(value = Unset, name = Unset, tpe = Unset)
           else ran.copy(name = name, tpe = tpe)
@@ -4125,27 +4087,22 @@ class Repl[version <: Scalac.Versions]
       case _ =>
         ()
 
-    // Under `Exhibit`, the reply carries the result as blocks (the value from its exhibit, the
-    // output by stream, the diagnostics, a stack trace) and the text fields stay empty; under
-    // the text renderings the reverse, so the reifier runs once either way.
-    val exhibiting: Boolean = render match
-      case Repl.Rendering.Exhibit(_) => true
-      case _                         => false
-
+    // The reply carries the result as blocks (the value from its exhibit, the output by stream,
+    // the diagnostics, a stack trace), and the text fields which once held the same stay empty.
     val ansi: Boolean = render match
       case Repl.Rendering.Exhibit(ansi) => ansi
-      case _                            => true
 
+    // The notices as diagnostics, the types embedded in each message rendered again through
+    // stenography where the compiler supplied semantic markup (`-Zsemantic-diagnostics`), and
+    // abbreviated against the session's imports (`semanticImports`) so that they read as the
+    // user wrote them. The (expensive) reifier is built only when some notice carries markup.
     def noticeBlocks(notices: List[Notice]): List[Block] =
-      if !exhibiting || notices.nil then Nil else reifierLock:
+      if notices.nil then Nil else reifierLock:
         val reifier: Optional[delicious.Reifier] =
           if notices.exists(_.markup.present) then semanticReifier else Unset
 
         given Syntax.Imports = semanticImports
         SemanticRender.blocks(notices, reifier)
-
-    def diagnosticsText(notices: List[Notice]): Text =
-      if exhibiting then t"" else renderDiagnostics(notices)
 
     // Rendering the outcome resolves classes through `loader` (the stack trace, the semantic
     // reifier) and decodes the exhibited value, any of which may throw an `Error` no guard above
@@ -4157,19 +4114,18 @@ class Repl[version <: Scalac.Versions]
         // The tokens carry the spans of any warnings, for the front-end to underline.
         val (plain, spans) = Repl.segments(output)
 
+        val result: List[Block] = Blocks.result(name, value.let(ExhibitRender.decode(_)), tpe)
+
         val blocks: List[Block] =
-          if !exhibiting then Nil
-          else
-            val result = Blocks.result(name, value.let(ExhibitRender.decode(_)), tpe)
-            Blocks.output(plain, spans, ansi) + noticeBlocks(notices) + result
+          Blocks.output(plain, spans, ansi) + noticeBlocks(notices) + result
 
         Repl.Reply.Ran
           ( id,
-            if exhibiting then Unset else value,
+            Unset,
             plain,
             tpe,
             name,
-            diagnosticsText(notices),
+            t"",
             Repl.mark(tokens, notices),
             spans,
             Blocks.encode(blocks) )
@@ -4178,7 +4134,7 @@ class Repl[version <: Scalac.Versions]
         // The tokens carry the errors' spans, mapped into the line's own coordinates by `compile`.
         def rejected(notices: List[Notice]): Repl.Reply.Rejected =
           val blocks: Text = Blocks.encode(noticeBlocks(notices))
-          Repl.Reply.Rejected(id, diagnosticsText(notices), Repl.mark(tokens, notices), blocks)
+          Repl.Reply.Rejected(id, t"", Repl.mark(tokens, notices), blocks)
 
         val advising: Optional[Seeking] = advice.value
 
@@ -4190,15 +4146,14 @@ class Repl[version <: Scalac.Versions]
               val advised: List[Notice] = found.or(notices)
               val blocks: Text = Blocks.encode(noticeBlocks(advised))
               val marked = Repl.mark(tokens, advised)
-              push(Repl.Reply.Advised(id, diagnosticsText(advised), marked, blocks))
+              push(Repl.Reply.Advised(id, t"", marked, blocks))
 
             rejected(notices)
 
       case Outcome.Threw(_, error, output) =>
-        // Render the exception's (trimmed) stack trace as a coloured teletype listing, rather than
-        // just its `toString`, so a thrown error surfaces where it came from. A stack trace carries
-        // no interpolated types, so it needs no semantic rendering; under `Exhibit` it becomes a
-        // block.
+        // The exception's (trimmed) stack trace as a block, rather than just its `toString`, so
+        // a thrown error surfaces where it came from. A stack trace carries no interpolated
+        // types, so it needs no semantic rendering.
         val (plain, spans) = Repl.segments(output)
 
         // A line that was interrupted threw nothing of its own: it is answered with a notice of
@@ -4210,25 +4165,19 @@ class Repl[version <: Scalac.Versions]
         if interruption.present then
           val message: Text = interruption.or(t"")
 
-          if exhibiting then
-            val notice: Block =
-              Block.Notice(pyrocosm.Tone.Warning, Unset, List(Block.paragraph(message)))
-            val blocks: List[Block] = Blocks.output(plain, spans, ansi) + List(notice)
-            Repl.Reply.Threw(id, plain, t"", tokens, spans, Blocks.encode(blocks))
-          else
-            Repl.Reply.Threw(id, plain, message, tokens, spans)
-        else if exhibiting then
+          val notice: Block =
+            Block.Notice(pyrocosm.Tone.Warning, Unset, List(Block.paragraph(message)))
+
+          val blocks: List[Block] = Blocks.output(plain, spans, ansi) + List(notice)
+          Repl.Reply.Threw(id, plain, t"", tokens, spans, Blocks.encode(blocks))
+        else
           val trace: StackTrace = StackTraceRender.trimmed(error)(using loader)
           val blocks: List[Block] = Blocks.output(plain, spans, ansi) + List(Blocks.trace(trace))
           Repl.Reply.Threw(id, plain, t"", tokens, spans, Blocks.encode(blocks))
-        else
-          val trace: Text = StackTraceRender.render(error)(using loader)
-          val rendered: Text = trace
-          Repl.Reply.Threw(id, plain, rendered, tokens, spans)
 
       case Outcome.Crashed(notices, _) =>
         val blocks: Text = Blocks.encode(noticeBlocks(notices))
-        Repl.Reply.Crashed(id, diagnosticsText(notices), tokens, blocks)
+        Repl.Reply.Crashed(id, t"", tokens, blocks)
 
     catch case error: Throwable =>
       val bolt: fulminate.Bolt = FlameBolts(FlameBolts.core, 1, 2).carrying(FlameBolts.of(error))

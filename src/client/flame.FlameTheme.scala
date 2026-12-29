@@ -33,41 +33,37 @@
 package flame
 
 import anticipation.Chroma
-import pyrocosm.{TerminalTheme, Token, Tone}
+import pyrocosm.{CodeTheme, TerminalTheme, Token, Tone}
 
-// Flame's terminal theme: the Zed colours the REPL has always used (see `FlameColours`),
-// mapped onto Pyrocosm's vocabulary.
+// Flame's terminal theme, in Pyrocosm's palette: code, and the roles Flame has always set in
+// code's colours (a reference as a term, a figure as a number, success as a type), in those of
+// `CodeTheme.Ember`, which are the Zed colours the REPL has always used and the ones a page
+// sets the same code in; and every other role in those of Pyrocosm's own terminal theme. What
+// is Flame's is the ground: the REPL is drawn inline, in the terminal's scrollback, and paints
+// no ground of its own beneath its code.
 object FlameTheme extends TerminalTheme:
-  // The editor's black ground, which a subdued colour fades toward.
-  def background: Chroma = Chroma(FlameColours.background)
-  def foreground: Chroma = Chroma(FlameColours.foreground)
-  def muted: Chroma = Chroma(FlameColours.subdued)
-  def key: Chroma = Chroma(FlameColours.parameter)
-  def reference: Chroma = Chroma(FlameColours.term)
-  def figure: Chroma = Chroma(FlameColours.number)
-  def units: Chroma = Chroma(FlameColours.comment)
-  def link: Chroma = Chroma(FlameColours.string)
-  def selection: Chroma = Chroma(FlameColours.selection)
+  private val ember: TerminalTheme = TerminalTheme.Ember
+
+  private def code(accent: Token.Accent): Chroma =
+    TerminalTheme.chroma(CodeTheme.Ember.accent(accent))
+
+  // The black of the terminal the colours were chosen for, which a subdued colour fades toward.
+  def background: Chroma = Chroma(0x000000)
+  def foreground: Chroma = TerminalTheme.chroma(CodeTheme.Ember.foreground)
+  def muted: Chroma = ember.muted
+  def key: Chroma = ember.key
+  def reference: Chroma = code(Token.Accent.Term)
+  def figure: Chroma = code(Token.Accent.Number)
+  def units: Chroma = ember.units
+  def link: Chroma = code(Token.Accent.String)
+  def selection: Chroma = ember.selection
 
   def tone(tone: Tone): Chroma = tone match
-    case Tone.Success => Chroma(FlameColours.tpe)
-    case Tone.Failure => Chroma(FlameColours.error)
-    case Tone.Warning => Chroma(FlameColours.parameter)
-    case Tone.Muted   => Chroma(FlameColours.comment)
-    case Tone.Accent  => Chroma(FlameColours.term)
-    case Tone.Info    => Chroma(FlameColours.string)
+    case Tone.Success => code(Token.Accent.Typal)
+    case Tone.Failure => code(Token.Accent.Error)
+    case Tone.Warning => ember.tone(Tone.Warning)
+    case Tone.Muted   => ember.tone(Tone.Muted)
+    case Tone.Accent  => code(Token.Accent.Term)
+    case Tone.Info    => code(Token.Accent.String)
 
-  def accent(accent: Token.Accent): Chroma = accent match
-    case Token.Accent.Keyword    => Chroma(FlameColours.keyword)
-    case Token.Accent.Modifier   => Chroma(FlameColours.keyword)
-    case Token.Accent.Command    => Chroma(FlameColours.keyword)
-    case Token.Accent.String     => Chroma(FlameColours.string)
-    case Token.Accent.Number     => Chroma(FlameColours.number)
-    case Token.Accent.Term       => Chroma(FlameColours.term)
-    case Token.Accent.Typal      => Chroma(FlameColours.tpe)
-    case Token.Accent.Symbol     => Chroma(FlameColours.symbol)
-    case Token.Accent.Parens     => Chroma(FlameColours.operator)
-    case Token.Accent.Error      => Chroma(FlameColours.error)
-    case Token.Accent.Unparsed   => Chroma(FlameColours.foreground)
-    case Token.Accent.Comment    => Chroma(FlameColours.comment)
-    case Token.Accent.Substitute => Chroma(FlameColours.foreground)
+  def accent(accent: Token.Accent): Chroma = code(accent)

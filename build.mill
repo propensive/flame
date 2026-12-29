@@ -350,7 +350,9 @@ object flame extends Project:
   // every tool's web front-end is served (`flame serve`).
   object web extends Component(core), Publishing:
     def mvnDeps = Task:
-      settings.webDeps(deps.soundness()) :+ mvn"dev.propensive:pyrocosm-web:${deps.pyrocosm()}"
+      settings.webDeps(deps.soundness())
+      :+ mvn"dev.propensive:pyrocosm-web:${deps.pyrocosm()}"
+      :+ mvn"dev.propensive:pyrocosm-terminal:${deps.pyrocosm()}"
 
   // The invocation point, ALONE in its own module (`src/launcher/flame_launcher.scala` — just the
   // `@main def repl = externalize(Client.run())`). It depends on `client`/`core`/`web` NOT as Mill

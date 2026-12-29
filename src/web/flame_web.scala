@@ -34,6 +34,7 @@ package flame
 
 import scala.caps
 
+import pyrocosm.{Block, Inline, Manner, Reports, TerminalRenderer}
 import soundness.*
 import codepages.utf8Codepage
 import formatting.compactJsonFormatting
@@ -86,31 +87,42 @@ case class ApiResult
 // `\\n` so the served script carries a real newline escape. Selects its two controls by
 // tag — the page has exactly one `<pre>` (the log) and one `<code>` (the editor).
 
-// Maps a typed `Repl.Reply` (from `react`) to the flat JSON result the REST API returns. Unlike
-// `resultReply`, this carries no highlight tokens and the value is plain text (the API's sessions
-// render in `Rendering.Inspect`), so it is safe to serialize straight to JSON.
-private def apiResult(reply: Repl.Reply): ApiResult = reply match
-  case Repl.Reply.Ran(_, value, output, tpe, name, diagnostics, _, _, _) =>
-    ApiResult
-      ( t"ran", value.or(t""), tpe.let(_.text).or(t""), output, name.or(t""), plain(diagnostics),
-        base = tpe.let(_.base).or(t"") )
+// Maps a typed `Repl.Reply` (from `react`) to the flat JSON result the REST API returns: the
+// reply's blocks, told apart (`Blocks.parts`), each part as the plain text Pyrocosm makes of
+// it, so that the API says what every other front-end shows, in text which is safe to
+// serialize straight to JSON. What the line printed is the reply's own text.
+def apiResult(reply: Repl.Reply): ApiResult =
+  val parts: Blocks.Parts = Blocks.parts(reply)
+  val problems: Text = plain(parts.problems)
 
-  case Repl.Reply.Threw(_, output, diagnostics, _, _, _) =>
-    ApiResult(t"error", output = output, diagnostics = plain(diagnostics))
+  reply match
+    case Repl.Reply.Ran(_, _, output, tpe, name, _, _, _, _) =>
+      val value: Text = parts.value.lay(t""):
+        case inline: Inline => plain(List(Block.Paragraph(List(inline))))
+        case block: Block   => plain(List(block))
 
-  case Repl.Reply.Rejected(_, diagnostics, _, _) =>
-    ApiResult(t"error", diagnostics = plain(diagnostics))
+      ApiResult
+        ( t"ran", value, tpe.let(_.text).or(t""), output, name.or(t""), problems,
+          base = tpe.let(_.base).or(t"") )
 
-  case Repl.Reply.Crashed(_, diagnostics, _, _) =>
-    ApiResult(t"error", diagnostics = plain(diagnostics))
+    case Repl.Reply.Threw(_, output, _, _, _, _) =>
+      ApiResult(t"error", output = output, diagnostics = problems)
 
-  case Repl.Reply.Failed(_, message) => ApiResult(t"error", diagnostics = message)
-  case _                             => ApiResult(t"error")
+    case Repl.Reply.Failed(_, message) => ApiResult(t"error", diagnostics = message)
+    case _                             => ApiResult(t"error", diagnostics = problems)
 
-// The REST API's sessions render as `Inspect`, so a diagnostic is coloured ANSI (types re-rendered
-// through stenography); strip the ANSI so the JSON carries clean text with the stenography-rendered
-// type names intact.
-private def plain(diagnostics: Text): Text = SemanticRender.stripAnsi(diagnostics)
+// The width the API's text is set at: the compiler's own page width, since no reader's
+// terminal is known.
+private val apiWidth: Int = 80
+
+// Blocks as plain text, without escape sequences, as a terse report has them (`Reports`): a
+// diagnostic as one line, of its severity and its message, and anything else (a value, a stack
+// trace, a table of bytecode) as the terminal renderer sets it plainly.
+private def plain(blocks: List[Block]): Text =
+  import pyrocosm.standardRendering.given
+  val renderer: TerminalRenderer = TerminalRenderer(ribbons = false)
+
+  Reports.lines(blocks, apiWidth, Manner.Terse, renderer).map(_.text.plain).join(t"\n")
 
 // The `Content-Type` for every JSON API response, and a helper that frames a JSON string as a
 // fixed-length body under a given status (`Http.Status` carries an `apply(headers, body)`).
@@ -294,10 +306,11 @@ object WebRepl:
     // Results are exhibited as blocks, without terminal colour.
     val sessions = Sessions(Repl.Rendering.Exhibit(ansi = false), frontend = true)
 
-    // The REST API's sessions are an INDEPENDENT registry, rendering results as plain text, so
-    // an API caller gets a `value` field it can use. API session names and browser session
-    // names never collide (separate `Sessions`).
-    val apiSessions = Sessions(Repl.Rendering.Inspect)
+    // The REST API's sessions are an INDEPENDENT registry, so API session names and browser
+    // session names never collide (separate `Sessions`). Its results are the same blocks,
+    // which `apiResult` renders as plain text, so an API caller gets a `value` field it can
+    // use.
+    val apiSessions = Sessions(Repl.Rendering.Exhibit(ansi = false))
 
     val api: Http.Request -> Optional[Http.Response] =
       caps.unsafe.unsafeAssumePure(restApi(apiSessions, help)(_))

@@ -96,7 +96,7 @@ object Sessions:
 // following as a `Reply.Advised` (see `Repl#react`) instead of holding the rejection up.
 // `switches` are the developer switches every session it opens is given (`Repl.Switches`).
 class Sessions[version <: Scalac.Versions]
-  ( render:   Repl.Rendering = Repl.Rendering.Inspect,
+  ( render:   Repl.Rendering = Repl.Rendering.plain,
     frontend: Boolean        = false,
     switches: Repl.Switches  = Repl.Switches.process )
   ( using scalac:      Scalac[version, Toolchain.Universe.Classfile],
