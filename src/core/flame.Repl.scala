@@ -1575,12 +1575,6 @@ object Repl:
   // happened to start it, and says nothing of what this command was asked. A REPL nobody gave
   // any (a benchmark's, one embedded in a program, the web front-end's) takes the process's own,
   // which for the first two is the invocation's.
-  case class Switches
-    ( cold:        Boolean = false,
-      coldProbes:  Boolean = false,
-      eagerAdvice: Boolean = false,
-      unprimed:    Boolean = false )
-
   object Switches:
     // The variables, for a client to hand on to the server it starts.
     val variables: List[Text] =
@@ -1598,6 +1592,12 @@ object Repl:
     lazy val process: Switches =
       import environments.javaBaseEnvironment
       of(summon[Environment])
+
+  case class Switches
+    ( cold:        Boolean = false,
+      coldProbes:  Boolean = false,
+      eagerAdvice: Boolean = false,
+      unprimed:    Boolean = false )
 
   def unadvised(statement: Text, eagerAdvice: Boolean = Switches.process.eagerAdvice): Text =
     val clause: Text = statement.trim.chomp(t"import ").trim.chomp(t"_root_.")
