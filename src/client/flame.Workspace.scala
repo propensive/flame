@@ -50,16 +50,16 @@ import pyrocosm.Tool
 //   language captureChecking    # a `/language` feature, as `--captureChecking` would enable it
 //   classpath lib/extra.jar     # a JAR or directory `/classload`ed on startup, one per line
 //   classpath out/classes
-//   port 4319                   # `--port`
+//   listen-port 4319            # `--port`: the TCP port of a REPL server (`flame listen`)
 //   host build.example.com      # `--host`
 //   join shared                 # `--join`: join this session if it exists
 //   create scratch              # `--create`: start a new session with this name
 //   history 1000                # keep up to this many prompt-history entries (default 100)
 //
-// `host`, `join`, `create` and `history` are single values, and the first source to give one
-// wins. `set`, `language` and `classpath` are LISTS, and ONE source gives the whole list
-// (`Tool#list`): a flag REPLACES the list a file configures, and the project's file the user's;
-// nothing is merged. On the command line a list is written with `:` between its entries
+// `listen-port`, `host`, `join`, `create` and `history` are single values, and the first source
+// to give one wins. `set`, `language` and `classpath` are LISTS, and ONE source gives the whole
+// list (`Tool#list`): a flag REPLACES the list a file configures, and the project's file the
+// user's; nothing is merged. On the command line a list is written with `:` between its entries
 // (`--classpath a.jar:b.jar`), and a flag which enables one setting by its name
 // (`--experimental`) counts as the command line's list for its kind.
 //
@@ -116,10 +116,6 @@ object Workspace:
   def historyFile(root: Text)(using Environment): Optional[Text] =
     Flame.projectState(root).let: directory =>
       safely(directory / Name[Linux](t"history")).let(_.encode)
-
-  // The REPL's TCP port as the project's file gives it, for `flame listen` and `flame --host`.
-  def port(directory: Text): Optional[Int] =
-    Flame.project(directory).atoms(t"port").head.let: (text: Text) => safely(text.as[Int])
 
   // A configuration file which exists and yet gave no document: it could not be read as TEL.
   private def unread(file: Optional[Path on Linux], document: Optional[Tel]): Optional[Text] =

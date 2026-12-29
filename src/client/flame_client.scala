@@ -52,12 +52,11 @@ import interpreters.posixInterpreter
 import logging.silentLogging
 import probates.cancelProbate
 import pyrocosm.TerminalFrontend
-import pyrocosm.interpretables.int
 // `soundness.*` also exports an unrelated `Tool` (anthology's, since flame's classpath has the
 // compiler driver), so Pyrocosm's tool descriptor is named explicitly: an explicit import beats
 // the wildcard. Its extension methods (`standard`, `version`, `repoFile`, …) are top-level in the
 // `pyrocosm` package, so each is imported by name where it is used.
-import pyrocosm.{Processes, Runtimes, Tool, ambient, operands, strays}
+import pyrocosm.{Ports, Processes, Runtimes, Tool, ambient, operands, strays}
 import socketBackends.javaBaseSockets
 import systems.javaBaseSystem
 import temporaryDirectories.systemTemporaryDirectory
@@ -66,14 +65,23 @@ import textMetrics.wideCharacterWidthMetric
 import threads.platformThreads
 
 // Flame's user interface, in one namespace: its subcommand and its flags. The object exists so
-// that each can carry its natural name (`ui.Port`, `ui.Host`) without a package-level `val`
-// shadowing the Soundness export of the same name for the whole `flame` package, as `Port` would
-// `urticose.Port` in everything compiled with this module.
+// that each can carry its natural name (`ui.Set`, `ui.Host`) without a package-level `val`
+// shadowing the Soundness export of the same name for the whole `flame` package, as `Set` would
+// in everything compiled with this module.
 object ui:
   val Listen = Subcommand("listen", "serve the terminal REPL over TCP, for remote clients")
 
-  val Port =
-    Flag[Int]("port", false, List('p'), "a TCP port — the web front-end, or a remote REPL server")
+  // The TCP port of a REPL server: the one `flame listen` serves on, and the one `flame --host`
+  // connects to. It is `listen-port` in a config file, named for its service as every tool's
+  // listener is, since plain `port` there is the web front-end's; on the command line it is
+  // still `--port` or `-p`. `Ports.flameRepl` where nothing says, so that the two ends agree
+  // without configuration.
+  val ListenPort: Tool.PortSetting =
+    Tool.port
+      ( t"listenPort",
+        Ports.flameRepl,
+        t"the TCP port of a REPL server, to serve on or to connect to",
+        List(t"port", 'p') )
 
   val Basic =
     Flag[Unit]("basic", false, Nil, "run a minimal, in-process, synchronous line-based REPL")
@@ -303,10 +311,6 @@ private def liveSessionNames(): List[Text] =
 
   socketPaths(socketDirectory).bind[List[Text], Text, List[Text]](ask).distinct
 
-// The default TCP port for `flame listen` (a remote-reachable REPL server) and for `flame --host`
-// when no `--port` is given. Arbitrary, but stable so the two ends agree without configuration.
-val defaultPort: Int = 4319
-
 // What a launch of the terminal REPL asks for: every flag and setting it takes, read once, with
 // the options it does not take (`strays`) and whether it was given an operand, which it has none
 // of (`extra`); either makes the command line one which is not understood. `unread` is a
@@ -314,7 +318,7 @@ val defaultPort: Int = 4319
 private case class Launch
   ( basic:    Boolean,
     host:     Optional[Text],
-    port:     Int,
+    port:     Tool.Ported,
     intent:   SessionIntent,
     settings: List[Text],
     history:  Workspace.HistoryConfig,
@@ -357,11 +361,13 @@ private def launch(arguments: List[Argument])
 
   val settings: List[Text]    = startupCommands(flaggedSettings, workspace)
   val basic:    Boolean       = ui.Basic().present
-  val port:     Int           = ui.Port().value.or(Workspace.port(directory)).or(defaultPort)
+  val port:     Tool.Ported   = Flame.port(ui.ListenPort)
   val intent:   SessionIntent = sessionIntent(arguments, workspace.join, workspace.create)
 
+  val listen: Setting of Text = ui.ListenPort.setting
+
   val own: List[Flag | Setting] =
-    List(ui.Host, ui.Port, ui.Join, ui.Create, ui.History, ui.Set, ui.Language, ui.Classpath)
+    List(ui.Host, listen, ui.Join, ui.Create, ui.History, ui.Set, ui.Language, ui.Classpath)
 
   val services: List[Flag | Setting] = Flame.serviceSettings
   val standard: List[Flag | Setting] = List(ui.Basic, Tool.ui.Version, Tool.ui.HelpFlag)
@@ -449,26 +455,35 @@ object Client uses parasite.threads, surveillance.Watcher:
                     if filed then ambient(misconfigured(bolt, message))
                     else ambient(sessionArgError(bolt, message))
 
+                  // The port matters only to a connection to another host, and one which is
+                  // not a port is refused there, in place of connecting to one nobody chose.
                   case intent => asked.host match
-                    case host: Text =>
-                      val port: Int = asked.port
-                      val settings: List[Text] = asked.settings
-                      ambient(connectRemote(host, port, intent, settings, asked.history, context))
+                    case host: Text => asked.port.number match
+                      case port: Int =>
+                        val settings: List[Text] = asked.settings
+                        ambient(connectRemote(host, port, intent, settings, asked.history, context))
+
+                      case _ =>
+                        ambient(Flame.misported(asked.port))
 
                     case _ =>
                       ambient(connectSocket(intent, asked.settings, asked.history, context))
 
           // `flame listen [--port N | -p N]` — a REPL server bound to a TCP port (not a per-process
           // UNIX socket), so a `flame --host` client on another machine can reach its sessions.
-          // Defaults to `defaultPort`; a non-numeric `--port` also falls back to it. Any other
-          // option, or an operand, is a command line which is not understood.
+          // The port is `--port`, else `listen-port` as the cascade gives it, else
+          // `Ports.flameRepl`. Any other option, or an operand, is a command line which is not
+          // understood, and so is a port which is not one.
           case ui.Listen() :: rest =>
-            val configured: Optional[Int] = Workspace.port(summon[Cli].workingDirectory.directory())
-            val port: Int = ui.Port().value.or(configured).or(defaultPort)
-            val strays: List[Text] = rest.strays(List(ui.Port))
+            val port: Tool.Ported = Flame.port(ui.ListenPort)
+            val accepted: List[Flag | Setting] = List(ui.ListenPort.setting)
+            val strays: List[Text] = rest.strays(accepted)
 
-            if strays.nil && rest.operands(List(ui.Port)).nil then ambient(serve(port))
-            else ambient(Flame.misuse(t"flame listen [--port <port>]", strays))
+            if !strays.nil || !rest.operands(accepted).nil
+            then ambient(Flame.misuse(t"flame listen [--port <port>]", strays))
+            else port.number match
+              case number: Int => ambient(serve(number))
+              case _           => ambient(Flame.misported(port))
 
           // Internal: the per-process UNIX-socket REPL server that `connectSocket`/`launchServer`
           // spawns in the background (see `launchServer`). Not a user-facing command — `serve` now
