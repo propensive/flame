@@ -54,7 +54,7 @@ import pyrocosm.{Block, Manner, TerminalFrontend, TerminalRenderer}
 // compiler driver), so Pyrocosm's tool descriptor is named explicitly: an explicit import beats
 // the wildcard. Its extension methods (`standard`, `version`, `repoFile`, …) are top-level in the
 // `pyrocosm` package, so each is imported by name where it is used.
-import pyrocosm.{Ports, Processes, Runtimes, Tool, WebService, ambient, operands, strays}
+import pyrocosm.{Attend, Ports, Processes, Runtimes, Tool, WebService, ambient, operands, strays}
 import socketBackends.javaBaseSockets
 import systems.javaBaseSystem
 import temporaryDirectories.systemTemporaryDirectory
@@ -466,7 +466,7 @@ object Client uses parasite.threads, surveillance.Watcher:
 // EXIT STATUS section of the manpage lists for `flame` itself.
 private type Launched =
   Conversed | Tool.UsageError.type | Tool.Misconfigured.type | ServerUnreachable.type |
-    SeveralServers.type
+    SeveralServers.type | Tool.Aborted.type
 
 // Begins what a command line which is the REPL's asks for (`launch`), or refuses it; with no
 // launch, the command line began with a word which is no subcommand, and Flame's usage is the
@@ -477,7 +477,7 @@ private type Launched =
 // not valid: no session is started for either. One body, and so one `ambient`, for every way a
 // launch can end: the statuses the manpage lists are those of the type it returns.
 private def begin(asked: Optional[Launch], context: ClientContext)
-  ( using Stdio, Monitor, Probate, Console, Environment, System, Resident )
+  ( using Cli, Stdio, Monitor, Probate, Console, Environment, System, Resident )
 :   Launched =
 
   asked.lay[Launched](Flame.usage(List(ui.Listen))): asked =>
@@ -490,7 +490,7 @@ private def begin(asked: Optional[Launch], context: ClientContext)
 // session, so they are simply ignored there. The port matters only to a connection to another
 // host, and one which is not a port is refused there, in place of connecting to one nobody chose.
 private def start(asked: Launch, context: ClientContext)
-  ( using Stdio, Monitor, Probate, Console, Environment, System, Resident )
+  ( using Cli, Stdio, Monitor, Probate, Console, Environment, System, Resident )
 :   Launched =
 
   if asked.basic then basicRepl(asked.settings, asked.terse) else asked.intent match
@@ -556,9 +556,13 @@ private def serve(portNumber: Int)(using Stdio, Monitor, Probate, System, Enviro
 // report (`replied`). `--set`/`--language` startup settings are applied first; `/quit` (or Ctrl+D
 // / EOF) ends the session. `async` has no effect here (every submission runs synchronously), so
 // `/set async` is intercepted with a short notice.
+//
+// An interrupt (Ctrl+C, or the signal) ends the session too, as it ends any command: the line
+// which is running is asked to stop, no more input is waited for, and the status is that of a
+// command which was interrupted (`Tool.Aborted`, 130).
 private def basicRepl(settings: List[Text], terse: Boolean)
-  ( using Stdio, Monitor, Probate, System, Resident, Environment )
-:   Exit =
+  ( using Cli, Stdio, Monitor, Probate, System, Resident, Environment )
+:   Exit | Tool.Aborted.type =
 
   given Scalac[3.9, Toolchain.Universe.Classfile] = Scalac(Nil)
   given Classloader = serverClassloader
@@ -576,6 +580,36 @@ private def basicRepl(settings: List[Text], terse: Boolean)
   val reader: ji.BufferedReader = ji.BufferedReader(ji.InputStreamReader(summon[Stdio].in, "UTF-8"))
   var id:     Int              = 0
   var buffer: Text             = t""
+
+  // The interrupt, watched for (`Attend.watch`). What it is told is done on the thread which
+  // delivers the signal, and is no more than saying so: to the line which is running, if one
+  // is, and to the wait for the next line of input, which the loop below is otherwise held in
+  // until the input ends. Vouched pure: the session and the wait both outlive the invocation's
+  // interest in the signal.
+  val waiting: Atomic.Ref[Optional[Promise[Unit]]] = Atomic.Ref.vacant[Promise[Unit]]
+
+  val interrupted: () -> Unit = caps.unsafe.unsafeAssumePure: () =>
+    repl.interrupt()
+    waiting().let(_.offer(()))
+
+  val watch: Attend.Watch = Attend.watch(interrupted)
+
+  // The next line of the input, or nothing: at its end, or because the interrupt came first,
+  // which the watch says. The line is read on a task of its own, since reading blocks until
+  // there is a line, and the interrupt could not otherwise end the wait.
+  def next(): Optional[Text] =
+    val settled: Promise[Unit] = Promise()
+    val line: Atomic.Ref[Optional[Text]] = Atomic.Ref.vacant[Text]
+    waiting() = settled
+
+    async:
+      line() = Optional(reader.readLine()).let(_.tt)
+      settled.offer(())
+
+    // An interrupt which came before the wait was there to be told of it.
+    if watch.interrupted then settled.offer(())
+    settled.attend()
+    line()
 
   // `Out.print` writes through a non-auto-flushing `PrintStream`, so flush after a prompt to be
   // sure it reaches the terminal before `readLine` blocks.
@@ -608,13 +642,11 @@ private def basicRepl(settings: List[Text], terse: Boolean)
 
       var running: Boolean = true
 
-      while running do
+      while running && !watch.interrupted do
         prompt(if buffer == t"" then t"> " else t"| ")
 
-        Optional(reader.readLine()) match
-          case line: String =>
-            val text: Text = line.tt
-
+        next() match
+          case text: Text =>
             if buffer == t"" && text.trim == t"/quit" then running = false
             else if buffer == t"" && text.trim == t"/set async" then
               Out.println(t"Async mode is not available in --basic")
@@ -633,14 +665,14 @@ private def basicRepl(settings: List[Text], terse: Boolean)
                 buffer = t""
                 submit(code)
 
-          // `readLine` answers `null` at EOF (Ctrl+D or a closed pipe): end the session on a fresh
-          // line.
+          // There is no line at the end of the input (Ctrl+D or a closed pipe), nor once the
+          // interrupt has come: end the session on a fresh line.
           case _ =>
             Out.println()
             running = false
   finally repl.dispose()
 
-  Exit.Ok
+  watch.outcome[Exit | Tool.Aborted.type](Exit.Ok)
 
 // Prints a reply of the `--basic` mode: its blocks, as every tool prints a report
 // (`Tool#report`), which is richly, in Flame's colours, at a terminal, and plainly, a line for
