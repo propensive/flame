@@ -121,8 +121,9 @@ class Sessions[version <: Scalac.Versions]
 
   def session(name: Text): Optional[Repl[version]] = lock(registry(_.probe(name, Unset)))
 
-  // Registers a fresh session under a name Pyrocosm issues, an animal nothing else on the machine
-  // is called, whichever tool's it is (`Names`), and returns the name; it is asked for under the
+  // Registers a fresh session under a name Pyrocosm issues, as `brave-otter`, which nothing else
+  // on the machine is called, whichever tool's it is (`Names`), and returns it; it is
+  // asked for under the
   // lock, so that no session is opened under the name (`open`) before this one is registered. It
   // is made as `rendering` and `developer` say, which are this registry's own unless its maker's
   // are given. A `lasting` one is nobody's own, and is not closed when the last connection to
