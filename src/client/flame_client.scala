@@ -193,7 +193,7 @@ object FlameSessions extends Tool.Service:
 
 // The web REPL as the daemon serves it, as every tool's web front-end is served: by `flame
 // serve`, or when a `config.tel` in the cascade says `serve`, behind the machine's Pyrocosm hub
-// at `/flame/` on the hub's origin, unless a `port` gives it one of its own; and until `flame
+// at `/flame/` on the hub's origin, and on its own `port` too where it has one; and until `flame
 // serve stop`, or the daemon's end. Pyrocosm's `WebService` is the serving; what Flame gives it
 // is what a serving shares between its pages (`WebRepl.prepare`, once for each serving: the
 // daemon's sessions, and the REST API over them, which answers what the front-end does not) and
@@ -613,6 +613,9 @@ private def basicRepl(intent: SessionIntent, settings: List[Text], terse: Boolea
 
     case Repl.Reply.Session(_, _, _, Repl.SessionOutcome.Exists) =>
       (FlameBolts(FlameBolts.core, 2, 2), Repl.messages.sessionExists(intent.requestedName))
+
+    case Repl.Reply.Session(_, _, _, Repl.SessionOutcome.Taken) =>
+      (FlameBolts(FlameBolts.core, 2, 3), Repl.messages.nameTaken(intent.requestedName))
 
     case _ =>
       Unset

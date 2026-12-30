@@ -37,36 +37,31 @@ import scala.caps
 import ambience.*
 import anthology.*
 import anticipation.*
-import capricious.*
 import coaxial.*
 import contingency.*
 import denominative.*
 import gossamer.*
 import hellenism.*
-import hieroglyph.*
 import murmuration.to
 import obligatory.*
 import parasite.*
 import prepositional.*
+import pyrocosm.Names
 import rudiments.*
 import rudiments.sortingAlgorithms.timsort
 import socketBackends.javaBaseSockets
 import stratiform.*
 import symbolism.*
-import turbulence.*
 import urticose.*
 import vacuous.*
 import zephyrine.*
 
-import classloaders.threadContextClassloader
-import hieroglyph.charsets.utf8Charset
-import hieroglyph.textSanitizers.skipSanitizer
-
 // A named collection of independent REPL sessions served over one socket. Each connection is bound
-// to a "current" session (a `Repl`), auto-assigned a fresh randomly-named session on connect, and
-// may switch to any existing session with a `/session` command. This is the multi-session server
-// that wraps the per-session engine (`Repl`); the socket protocol (`serve`/`converse`/`respond`)
-// used to live on `Repl` itself, back when there was exactly one shared session.
+// to a "current" session (a `Repl`), auto-assigned a fresh session on connect, under a name
+// Pyrocosm issues, and may switch to any existing session with a `/session` command. This is the
+// multi-session server that wraps the per-session engine (`Repl`); the socket protocol
+// (`serve`/`converse`/`respond`) used to live on `Repl` itself, back when there was exactly one
+// shared session.
 object Sessions:
   // Vouches that `value`'s tracked captures do not outlive their scope, discarding its capture
   // set (Soundness's codec-thunk seal idiom, rep/DECISIONS.md). The explicitly
@@ -74,20 +69,14 @@ object Sessions:
   // type argument, which would instead demand purity of the argument itself.
   private def vouchPure[value](value: value^): value = caps.unsafe.unsafeAssumePure(value)
 
-  // The animal names sessions are drawn from — read from Nomenclature's classpath resource, with a
-  // small hard-coded fallback should the resource be unreadable.
-  private val fallback: List[Text] =
-    List
-      ( t"aardvark", t"badger", t"cheetah", t"dolphin", t"eagle", t"ferret", t"gazelle",
-        t"heron", t"ibis", t"jaguar", t"koala", t"lemur", t"marmot", t"newt", t"otter",
-        t"penguin", t"quokka", t"raccoon", t"salmon", t"tapir", t"urchin", t"vulture",
-        t"walrus", t"yak", t"zebra" )
+  // The tool whose sessions these are, as Pyrocosm's record of the machine's names has it.
+  private val tool: Text = t"flame"
 
-  lazy val animals: List[Text] =
-    val loaded: Optional[List[Text]] =
-      safely(cp"/nomenclature/animals.txt".read[Text].lines.map(_.trim).filter(_ != t""))
-
-    loaded.let { list => if list.nil then Unset else list }.or(fallback)
+  // What became of asking for a session under a name somebody chose (`Sessions#open`): it was
+  // started; or there is one of that name here already; or the name is another tool's on this
+  // machine, a run's or a build's or a session's of another daemon, and no session was started.
+  enum Opening:
+    case Created, Exists, Taken
 
 // `frontend` says the connections are a front-end's, which shows what the server pushes of its own
 // accord, rather than a client's that expects only answers to what it asked. Each session a
@@ -132,11 +121,12 @@ class Sessions[version <: Scalac.Versions]
 
   def session(name: Text): Optional[Repl[version]] = lock(registry(_.probe(name, Unset)))
 
-  // Registers a fresh session under a random animal name not already in use (falling back to a
-  // numbered suffix in the astronomically-unlikely event every animal is taken), and returns the
-  // name. It is made as `rendering` and `developer` say, which are this registry's own unless
-  // its maker's are given. A `lasting` one is nobody's own, and is not closed when the last
-  // connection to have joined it has gone: what the REST API starts, which holds no connection.
+  // Registers a fresh session under a name Pyrocosm issues, an animal nothing else on the machine
+  // is called, whichever tool's it is (`Names`), and returns the name; it is asked for under the
+  // lock, so that no session is opened under the name (`open`) before this one is registered. It
+  // is made as `rendering` and `developer` say, which are this registry's own unless its maker's
+  // are given. A `lasting` one is nobody's own, and is not closed when the last connection to
+  // have joined it has gone: what the REST API starts, which holds no connection.
   def create
     ( rendering: Repl.Rendering = render,
       developer: Repl.Switches  = switches,
@@ -144,16 +134,7 @@ class Sessions[version <: Scalac.Versions]
   :   Text =
 
     lock:
-      val taken: Set[Text] = registry(_.keys)
-      val free: List[Text] = Sessions.animals.filter: animal => !taken.has(animal)
-
-      val name: Text =
-        Random.global.shuffle(free).head.or:
-          var n = 2
-          val base = Random.global.shuffle(Sessions.animals).head.or(t"session")
-          while taken.has(t"$base$n") do n += 1
-          t"$base$n"
-
+      val name: Text = Names.shared.issue(Sessions.tool)
       val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, rendering, developer)
       registry(_.put(name, repl))
       if !lasting then anonymous(_.put(name, true))
@@ -164,8 +145,8 @@ class Sessions[version <: Scalac.Versions]
     lock { holders { holders => holders.put(name, holders.lookup(name, 0) + 1) } }
 
   // Notes that one connection fewer is on the session `name`, and closes the session if that was
-  // the last and nobody named it. The session is forgotten under the lock and closed outside it:
-  // closing waits for a compile in flight.
+  // the last and nobody named it. The session is forgotten under the lock, where its name is
+  // given back too, and closed outside it: closing waits for a compile in flight.
   private def release(name: Text): Unit =
     val abandoned: Optional[Repl[version]] = lock:
       val remaining: Int = holders: holders =>
@@ -173,30 +154,35 @@ class Sessions[version <: Scalac.Versions]
         holders.put(name, fewer)
         fewer
 
-      if remaining > 0 || !anonymous(_.lookup(name, false)) then Unset
-      else registry(_.pull(name, Unset))
+      if remaining > 0 || !anonymous(_.lookup(name, false)) then Unset else
+        val forgotten: Optional[Repl[version]] = registry(_.pull(name, Unset))
+        if forgotten.present then Names.shared.release(name)
+        forgotten
 
     abandoned.let(_.dispose())
 
   // Registers a fresh session under the given `name` — the one a client asked for with `--session`
-  // or `/session` — unless one of that name already exists. `true` when it was created, which
-  // it is as `create` makes one.
+  // or `/session` — unless one of that name already exists, or the name is held by another
+  // daemon on this machine: the name is claimed (`Names`), so that it is issued to nothing else
+  // while the session lasts. What is `Created` is as `create` makes one.
   def open
     ( name: Text, rendering: Repl.Rendering = render, developer: Repl.Switches = switches )
-  :   Boolean =
+  :   Sessions.Opening =
 
     lock:
-      if registry(_.holds(name)) then false
+      if registry(_.holds(name)) then Sessions.Opening.Exists
+      else if !Names.shared.claim(name, Sessions.tool) then Sessions.Opening.Taken
       else
         val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, rendering, developer)
         registry(_.put(name, repl))
-        true
+        Sessions.Opening.Created
 
-  // Closes every session (see `Repl#close`) and forgets them all: without this, each session's
-  // warm compiler stays alive for as long as the process does.
+  // Closes every session (see `Repl#close`) and forgets them all, giving the name of each back:
+  // without this, each session's warm compiler stays alive for as long as the process does.
   def close(): Unit =
     val closing: List[Repl[version]] = lock:
       val all: List[Repl[version]] = registry(_.values)
+      registry(_.keys).each(Names.shared.release(_))
       registry(_.clear())
       holders(_.clear())
       anonymous(_.clear())
@@ -390,15 +376,24 @@ class Sessions[version <: Scalac.Versions]
 
       case Repl.Request.Session(id, name) =>
         val wasAbsent: Boolean = current.absent
-        val created: Boolean =
-          if name == t"" then wasAbsent else open(name, rendering, developer)
 
-        if name != t"" then switch(name)
-        if created && name != t"" then prime(name)
-        val outcome = if created then Repl.SessionOutcome.Created else Repl.SessionOutcome.Joined
-        val reply = Repl.Reply.Session(id, currentName, names, outcome)
-        applyContext()
-        reply
+        val opening: Sessions.Opening =
+          if name != t"" then open(name, rendering, developer)
+          else if wasAbsent then Sessions.Opening.Created
+          else Sessions.Opening.Exists
+
+        // A name which is another daemon's on this machine starts no session, and the
+        // connection stays where it was: on no session, if it was on none.
+        if opening == Sessions.Opening.Taken then
+          Repl.Reply.Session(id, current.or(t""), names, Repl.SessionOutcome.Taken)
+        else
+          val created: Boolean = opening == Sessions.Opening.Created
+          if name != t"" then switch(name)
+          if created && name != t"" then prime(name)
+          val outcome = if created then Repl.SessionOutcome.Created else Repl.SessionOutcome.Joined
+          val reply = Repl.Reply.Session(id, currentName, names, outcome)
+          applyContext()
+          reply
 
       case Repl.Request.Join(id, name) =>
         if session(name).present then
@@ -409,13 +404,18 @@ class Sessions[version <: Scalac.Versions]
           Repl.Reply.Session(id, current.or(t""), names, Repl.SessionOutcome.Missing)
 
       case Repl.Request.Create(id, name) =>
-        if open(name, rendering, developer) then
-          switch(name)
-          prime(name)
-          applyContext()
-          Repl.Reply.Session(id, name, names, Repl.SessionOutcome.Created)
-        else
-          Repl.Reply.Session(id, current.or(t""), names, Repl.SessionOutcome.Exists)
+        open(name, rendering, developer) match
+          case Sessions.Opening.Created =>
+            switch(name)
+            prime(name)
+            applyContext()
+            Repl.Reply.Session(id, name, names, Repl.SessionOutcome.Created)
+
+          case Sessions.Opening.Exists =>
+            Repl.Reply.Session(id, current.or(t""), names, Repl.SessionOutcome.Exists)
+
+          case Sessions.Opening.Taken =>
+            Repl.Reply.Session(id, current.or(t""), names, Repl.SessionOutcome.Taken)
 
       case Repl.Request.SessionList(id) =>
         Repl.Reply.SessionList(id, names)

@@ -235,6 +235,13 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
       case Session.Join(name)   => Repl.Request.Join(_, name)
       case Session.Create(name) => Repl.Request.Create(_, name)
 
+    // The name which was asked for, which is what a refusal is about: the reply's own is the
+    // session the connection is on, and it is on none.
+    def asked(name: Text): Text = options.session match
+      case Session.Default        => name
+      case Session.Join(chosen)   => chosen
+      case Session.Create(chosen) => chosen
+
     engine.request(open): reply =>
       lock:
         reply match
@@ -245,6 +252,9 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
 
               case Repl.SessionOutcome.Exists =>
                 refuse(FlameBolts(FlameBolts.core, 2, 2), Repl.messages.sessionExists(name))
+
+              case Repl.SessionOutcome.Taken =>
+                refuse(FlameBolts(FlameBolts.core, 2, 3), Repl.messages.nameTaken(asked(name)))
 
               case Repl.SessionOutcome.Created =>
                 note(Repl.messages.started(name))
@@ -510,6 +520,9 @@ class ReplInterface(engine: Engine, options: ReplInterface.Options)(using Monito
         reply match
           case Repl.Reply.Session(_, current, names, outcome) =>
             if name == t"" then note(Repl.messages.sessionList(current, names))
+            else if outcome == Repl.SessionOutcome.Taken then
+              val bolt: fulminate.Bolt = FlameBolts(FlameBolts.core, 2, 3)
+              notice(Tone.Failure, t"${bolt.label} ${Repl.messages.nameTaken(name)}")
             else if outcome == Repl.SessionOutcome.Created then note(Repl.messages.started(current))
             else note(Repl.messages.switched(current))
 

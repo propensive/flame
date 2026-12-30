@@ -49,7 +49,9 @@ accept the keywords documented in `src/client/flame.Workspace.scala` (`set`, `la
 `serve` keeps the web REPL running in the daemon, for as long as the daemon lives — so it is
 simply there, at `http://localhost:8090/flame/`, without a `flame serve` ever being run — and
 `flame quit` brings it down. That address is the machine's Pyrocosm hub, which serves every
-Pyrocosm tool's front-end under one origin; `port` serves the REPL on a port of its own as well. A user file that does just that:
+Pyrocosm tool's front-end under one origin: on port 8090, or on a free port while something
+else has 8090, and `flame serve` and `flame hub log` say which. `port` serves the REPL on a port
+of its own as well. A user file that does just that:
 
 ```
 tel 1.0
