@@ -124,48 +124,94 @@ object McpTests extends Suite(m"Flame MCP tests"):
     val escaped: Text = text.sub(t"\\", t"\\\\").sub(t"\"", t"\\\"").sub(t"\n", t"\\n")
     t"\"$escaped\""
 
+  // What the tests ask, in the order it is asked in. The sessions are shared by the tests, so
+  // what one is answered depends on what was asked before it, while a runner may run the
+  // tests in another order than they are written in, or several at once, or none at all (to
+  // list them). So each test's questions are a step, which is declared where the test is but
+  // asked only when a test first needs its answer, after every step declared before it, once.
+  private final class Course():
+    private var latest: Optional[Step[?]] = Unset
+
+    final class Step[result](earlier: Optional[Step[?]], body: () -> result):
+      private var answer: Optional[Either[Throwable, result]] = Unset
+
+      private[Course] def settle(): Either[Throwable, result] = answer.or:
+        earlier.let(_.settle())
+
+        val settled: Either[Throwable, result] =
+          try Right(body()) catch case error: Throwable => Left(error)
+
+        answer = settled
+        settled
+
+      def apply(): result = Course.this.synchronized(settle()) match
+        case Right(result) => result
+        case Left(error)   => throw error
+
+    // A step's questions are asked of what the suite shares, which is nothing the checker of
+    // captures need follow from here to the test which is answered.
+    def step[result](body: => result): Step[result] = synchronized:
+      val step: Step[result] = Step(latest, scala.caps.unsafe.unsafeAssumePure(() => body))
+      latest = step
+      step
+
   def run(): Unit =
-    val root: Text = scratch()
-    val configured: Text = scratch()
-    val unread: Text = scratch()
-    write(configured, t".pyrocosm/flame/config.tel", t"tel 1.0\nset feature\n")
-    write(unread, t".pyrocosm/flame/config.tel", t"tel 1.0\nset   \n   feature\n          deeper\n")
+    val course: Course = Course()
+
+    // The scratch directories are made when a step first needs one, and deleted by the last.
+    lazy val root: Text = scratch()
+    lazy val served: Text = scratch()
+
+    lazy val configured: Text =
+      scratch().tap(write(_, t".pyrocosm/flame/config.tel", t"tel 1.0\nset feature\n"))
+
+    lazy val unread: Text =
+      val content: Text = t"tel 1.0\nset   \n   feature\n          deeper\n"
+      scratch().tap(write(_, t".pyrocosm/flame/config.tel", content))
 
     suite(m"What the daemon answers"):
-      val opened: Api.Opened = Answering.open(root, Unset)
-      val first: Text = opened.session.name
+      lazy val opened: Api.Opened = Answering.open(root, Unset)
+      lazy val first: Text = opened.session.name
 
       // How many inputs the session began with: none, unless the user's own configuration
       // starts every session with something, which these tests count from.
-      val base: Int = opened.session.inputs
+      lazy val base: Int = opened.session.inputs
 
       def evaluate(code: Text): Api.Evaluation = Answering.evaluate(first, code, patient)
 
-      test(m"a session is opened for a workspace, and listed"):
-        val listed: Optional[Api.Session] = Answering.sessions().seek(_.name == first)
+      val listedStep = course.step:
+        // The session is opened before the sessions are listed, not while they are.
+        val name: Text = first
+        val listed: Optional[Api.Session] = Answering.sessions().seek(_.name == name)
 
         ( opened.session.workspace, base - opened.startup.count(_ => true),
           opened.configuration, listed.let(_.workspace), listed.let(_.connections) )
 
+      test(m"a session is opened for a workspace, and listed")(listedStep())
+
       . assert(_ == (root, 0, Unset, root, 0))
 
-      test(m"an expression is answered with its name, its type and its value"):
+      val sumStep = course.step:
         val answer: Api.Evaluation = evaluate(t"1 + 1")
 
         ( answer.running, answer.outcome, answer.value, answer.tpe, answer.base,
           answer.name.present, answer.input - base, answer.diagnostics, answer.thrown,
           answer.truncated )
 
+      test(m"an expression is answered with its name, its type and its value")(sumStep())
+
       . assert(_ == (false, t"ran", t"2", t"2", t"Int", true, 1, Nil, Unset, false))
 
-      test(m"a definition is used by a later input"):
+      val definedStep = course.step:
         val defined: Api.Evaluation = evaluate(t"val answer = 40")
         val used: Api.Evaluation = evaluate(t"answer + 2")
         (defined.name, defined.outcome, used.value, used.outcome)
 
+      test(m"a definition is used by a later input")(definedStep())
+
       . assert(_ == (t"answer", t"ran", t"42", t"ran"))
 
-      test(m"what a line prints is told apart by its stream"):
+      val printedStep = course.step:
         val code: Text =
           t"""{ println("to the output"); java.lang.System.err.println("to the error") }"""
 
@@ -173,43 +219,55 @@ object McpTests extends Suite(m"Flame MCP tests"):
 
         (answer.outcome, answer.stdout.trim, answer.stderr.trim)
 
+      test(m"what a line prints is told apart by its stream")(printedStep())
+
       . assert(_ == (t"ran", t"to the output", t"to the error"))
 
-      test(m"a line which does not compile is rejected, with what is wrong and where"):
+      val rejectedStep = course.step:
         val answer: Api.Evaluation = evaluate(t"""val count: Int = "many"""")
 
         ( answer.outcome, answer.value, answer.diagnostics.map(_.severity).to[Set],
           answer.diagnostics.exists(_.message.contains(t"Int")), answer.marks.map(_.line).to[Set],
           answer.marks.map(_.severity).to[Set] )
 
+      test(m"a line which does not compile is rejected, with what is wrong and where")
+        (rejectedStep())
+
       . assert(_ == (t"rejected", Unset, Set(t"error"), true, Set(1), Set(t"error")))
 
-      test(m"a line which throws is answered with the exception and its stack trace"):
+      val thrownStep = course.step:
         val answer: Api.Evaluation = evaluate(t"""sys.error("boom")""")
 
         ( answer.outcome, answer.thrown.let(_.message), answer.thrown.let(_.exception),
           answer.thrown.let(_.trace.contains(t"boom")) )
 
+      test(m"a line which throws is answered with the exception and its stack trace")(thrownStep())
+
       . assert(_ == (t"threw", t"boom", t"java.lang.RuntimeException", true))
 
-      test(m"a `def` is answered with its signature, and a command with what it lists"):
+      val signatureStep = course.step:
         val defined: Api.Evaluation = evaluate(t"def twice(number: Int): Int = number*2")
         val listed: Api.Evaluation = evaluate(t"/context")
 
         ( defined.outcome, defined.message.let(_.contains(t"twice")), listed.outcome,
           listed.message.present )
 
+      test(m"a `def` is answered with its signature, and a command with what it lists")
+        (signatureStep())
+
       . assert(_ == (t"ran", true, t"ran", true))
 
-      test(m"a second session does not see what the first defined"):
+      val apartStep = course.step:
         val second: Text = Answering.open(root, Unset).session.name
         val answer: Api.Evaluation = Answering.evaluate(second, t"answer + 2", patient)
         val closed: Boolean = Answering.close(second)
         (second != first, answer.outcome, closed, Answering.sessions().exists(_.name == second))
 
+      test(m"a second session does not see what the first defined")(apartStep())
+
       . assert(_ == (true, t"rejected", true, false))
 
-      test(m"a long evaluation is answered as running, with what it has printed, and is a job"):
+      val longStep = course.step:
         val code: Text = t"""{ println("begun"); Thread.sleep(600000) }"""
         val begun: Api.Evaluation = Answering.evaluate(first, code, 100)
         wait(300)(Answering.evaluation(first, begun.input, Unset).stdout.contains(t"begun"))
@@ -224,12 +282,15 @@ object McpTests extends Suite(m"Flame MCP tests"):
           interruption.lines, ended.running, ended.outcome, ended.message,
           Jobs.shared(during.job.or(t"")).let(_.outcome.let(_.word)) )
 
+      test(m"a long evaluation is answered as running, with what it has printed, and is a job")
+        (longStep())
+
       . assert:
           _ ==
             ( true, Unset, t"begun", true, 1, 1, false, t"interrupted", t"Interrupted",
               t"cancelled" )
 
-      test(m"a long evaluation is interrupted by calling off its job"):
+      val cancelledStep = course.step:
         val code: Text = t"""{ println("begun again"); Thread.sleep(600000) }"""
         val begun: Api.Evaluation = Answering.evaluate(first, code, 100)
         wait(300)(Answering.evaluation(first, begun.input, Unset).stdout.contains(t"begun"))
@@ -237,15 +298,19 @@ object McpTests extends Suite(m"Flame MCP tests"):
         val ended: Api.Evaluation = Answering.evaluation(first, begun.input, patient)
         (begun.running, begun.job.present, cancelled, ended.outcome)
 
+      test(m"a long evaluation is interrupted by calling off its job")(cancelledStep())
+
       . assert(_ == (true, true, true, t"interrupted"))
 
-      test(m"an evaluation which ends in time is no job"):
+      val promptStep = course.step:
         val answer: Api.Evaluation = evaluate(t"2 + 2")
         (answer.job, Jobs.shared(t"$first-${answer.input}").present)
 
+      test(m"an evaluation which ends in time is no job")(promptStep())
+
       . assert(_ == (Unset, false))
 
-      test(m"a value which is very long is cut short, and said to be"):
+      val cutStep = course.step:
         val answer: Api.Evaluation = evaluate(t""""flame"*20000""")
         val brief: Api.History = Answering.history(first, 1, Unset)
 
@@ -254,9 +319,11 @@ object McpTests extends Suite(m"Flame MCP tests"):
           brief.entries.map(_.truncated),
           brief.entries.map(_.value.let(_.length <= Answering.brief + Api.cut.length)) )
 
+      test(m"a value which is very long is cut short, and said to be")(cutStep())
+
       . assert(_ == (t"ran", true, true, true, List(true), List(true)))
 
-      test(m"the history is the session's inputs, the oldest first, and can be asked for in part"):
+      val historyStep = course.step:
         val whole: Api.History = Answering.history(first, 50, Unset)
         val latest: Api.History = Answering.history(first, 2, Unset)
         val early: Api.History = Answering.history(first, 2, base + 4)
@@ -267,10 +334,13 @@ object McpTests extends Suite(m"Flame MCP tests"):
             List(whole.inputs - 1, whole.inputs), early.entries.map(_.input - base),
           Answering.history(first, Unset, Unset).entries.count(_ => true) <= Answering.recent )
 
+      test(m"the history is the session's inputs, the oldest first, and can be asked for in part")
+        (historyStep())
+
       . assert:
           _ == (true, List(1, 2, 3), List(t"1 + 1", t"val answer = 40"), true, List(2, 3), true)
 
-      test(m"a line somebody else submitted is in the history, and its session is theirs"):
+      val theirsStep = course.step:
         val sessions: Sessions[3.9] = FlameSessions.sessions
         val connection: sessions.Connection = supervise(sessions.connection(_ => ()))
 
@@ -286,9 +356,12 @@ object McpTests extends Suite(m"Flame MCP tests"):
 
         ( Answering.history(first, 2, Unset).entries.map(_.code), seen.value, held, joined, left )
 
+      test(m"a line somebody else submitted is in the history, and its session is theirs")
+        (theirsStep())
+
       . assert(_ == (List(t"val theirs = 7", t"theirs + 1"), t"8", t"↯/f.19.8.5", 1, 0))
 
-      test(m"the scope is what the inputs have named, the newest first, each once"):
+      val scopeStep = course.step:
         evaluate(t"val answer = \"forty-two\"")
         val scope: List[Api.Binding] = Answering.scope(first)
 
@@ -297,9 +370,11 @@ object McpTests extends Suite(m"Flame MCP tests"):
           scope.seek(_.name == t"twice").let(_.tpe.let(_.contains(t"Int"))),
           scope.exists(_.kind == t"result"), scope.map(_.input) == scope.map(_.input).sort.reverse )
 
+      test(m"the scope is what the inputs have named, the newest first, each once")(scopeStep())
+
       . assert(_ == ((t"val", t"String"), 1, t"def", true, true, true))
 
-      test(m"completions are offered in a session's scope, and no more than are asked for"):
+      val completionsStep = course.step:
         val members: Api.Completions = Answering.completions(first, t"answer.len", Unset, Unset)
         val few: Api.Completions = Answering.completions(first, t"answer.", Unset, 3)
         val commands: Api.Completions = Answering.completions(first, t"/cl", Unset, Unset)
@@ -307,9 +382,12 @@ object McpTests extends Suite(m"Flame MCP tests"):
         ( members.candidates.exists(_.name == t"length"), few.candidates.count(_ => true),
           few.total > 3, commands.candidates.map(_.kind).to[Set] )
 
+      test(m"completions are offered in a session's scope, and no more than are asked for")
+        (completionsStep())
+
       . assert(_ == (true, 3, true, Set(t"command")))
 
-      test(m"a session starts with what its project's configuration says"):
+      val configuredStep = course.step:
         val started: Api.Opened = Answering.open(configured, Unset)
         val closed: Boolean = Answering.close(started.session.name)
 
@@ -320,21 +398,25 @@ object McpTests extends Suite(m"Flame MCP tests"):
           started.startup.keep(1).map(_.message), started.startup.keep(1).map(_.input),
           started.session.inputs == started.startup.count(_ => true), closed )
 
+      test(m"a session starts with what its project's configuration says")(configuredStep())
+
       . assert:
           _ ==
             ( true, List(t"/set feature"), List(t"ran"), List(t"feature enabled"), List(1), true,
               true )
 
-      test(m"a session is opened under a name, once"):
+      val namedStep = course.step:
         val name: Text = t"mcp-test-${java.lang.Long.toString(java.lang.System.nanoTime, 36).nn.tt}"
         val named: Api.Opened = Answering.open(root, name)
         val again: Text = refused(Answering.open(root, name))
         val closed: Boolean = Answering.close(name)
         (named.session.name == name, again, closed)
 
+      test(m"a session is opened under a name, once")(namedStep())
+
       . assert(_ == (true, t"↯/f.19.8.3", true))
 
-      test(m"what cannot be answered is refused with its code"):
+      val refusalsStep = course.step:
         ( refused(Answering.evaluate(t"no-such-session", t"1", Unset)),
           refused(Answering.history(t"no-such-session", Unset, Unset)),
           refused(Answering.close(t"no-such-session")),
@@ -343,13 +425,17 @@ object McpTests extends Suite(m"Flame MCP tests"):
           refused(Answering.evaluation(first, 100000, Unset)),
           refused(Answering.open(unread, Unset)) )
 
+      test(m"what cannot be answered is refused with its code")(refusalsStep())
+
       . assert:
           _ ==
             ( t"↯/f.19.8.1", t"↯/f.19.8.1", t"↯/f.19.8.1", t"↯/f.19.8.2", t"↯/f.19.8.2",
               t"↯/f.19.8.6", t"↯/f.19.8.7" )
 
-      test(m"a session is closed, and is no longer listed"):
+      val closedStep = course.step:
         (Answering.close(first), Answering.sessions().exists(_.name == first))
+
+      test(m"a session is closed, and is no longer listed")(closedStep())
 
       . assert(_ == (true, false))
 
@@ -359,39 +445,54 @@ object McpTests extends Suite(m"Flame MCP tests"):
       val versioned: Text =
         t"""{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":$client}"""
 
-      val opened: Optional[Http.Response] = post(Unset, rpc(1, t"initialize", versioned))
+      lazy val opened: Optional[Http.Response] = post(Unset, rpc(1, t"initialize", versioned))
 
-      val session: Optional[Text] =
+      lazy val session: Optional[Text] =
         opened.let(_.textHeaders.seek(_.key.lower == t"mcp-session-id").let(_.value)).or(Unset)
 
-      val listing: Text = post(session, rpc(2, t"tools/list", t"{}")).let(text(_)).or(t"")
+      lazy val listing: Text = post(session, rpc(2, t"tools/list", t"{}")).let(text(_)).or(t"")
 
-      test(m"a session is opened, with the server named"):
+      val initializedStep = course.step:
         (session.present, opened.let(text(_)).let(_.contains(t""""flame"""")))
+
+      test(m"a session is opened, with the server named")(initializedStep())
 
       . assert(_ == (true, true))
 
-      test(m"every tool is listed"):
+      val toolsStep = course.step:
         List
           ( t"sessions", t"open", t"close", t"evaluate", t"evaluation", t"interrupt",
             t"history", t"scope", t"completions", t"cancel", t"daemon", t"jobs", t"job" )
         . filter { tool => !listing.contains(t""""name": "$tool"""") }
 
+      test(m"every tool is listed")(toolsStep())
+
       . assert(_ == Nil)
 
-      test(m"the listing of the tools is small enough to send to every client"):
+      val sizeStep = course.step:
         listing.length
+
+      test(m"the listing of the tools is small enough to send to every client")(sizeStep())
 
       . assert(_ < 100000)
 
-      test(m"the documentation is a resource"):
+      val documentationStep = course.step:
         post(session, rpc(3, t"resources/read", t"""{"uri":"flame://docs"}"""))
         . let(text(_)).let(_.contains(t"Flame's MCP server"))
 
+      test(m"the documentation is a resource")(documentationStep())
+
       . assert(_ == true)
 
-      val begun: Text = call(session, 4, t"open", t"""{"workspace":${quoted(root)}}""")
-      val first: Text = Answering.sessions().seek(_.workspace == root).let(_.name).or(t"")
+      // The server's tests have a workspace of their own, so the session opened for it is
+      // theirs, whatever other sessions there are.
+      lazy val begun: Text = call(session, 4, t"open", t"""{"workspace":${quoted(served)}}""")
+
+      lazy val first: Text =
+        begun.pipe { _ => Answering.sessions().seek(_.workspace == served).let(_.name).or(t"") }
+
+      // Whether a tool answered `true`, which an answer that failed says of `isError`.
+      def affirmed(answer: Text): Boolean = answer.contains(t"true") && !answer.contains(t"isError")
 
       def evaluate(id: Int, name: Text, code: Text): Text =
         val arguments: Text =
@@ -399,57 +500,75 @@ object McpTests extends Suite(m"Flame MCP tests"):
 
         call(session, id, t"evaluate", arguments)
 
-      test(m"a session is opened through the server, with its optional parameter left out"):
+      val begunStep = course.step:
         (first != t"", begun.contains(first), begun.contains(t"isError"))
+
+      test(m"a session is opened through the server, with its optional parameter left out")
+        (begunStep())
 
       . assert(_ == (true, true, false))
 
-      test(m"a value is evaluated through the server"):
+      val valueStep = course.step:
         val answer: Text = evaluate(5, first, t"6*7")
         (answer.contains(t"42"), answer.contains(t"Int"), answer.contains(t"isError"))
 
+      test(m"a value is evaluated through the server")(valueStep())
+
       . assert(_ == (true, true, false))
 
-      test(m"a definition is used by a later input through the server"):
+      val laterStep = course.step:
         evaluate(6, first, t"val elsinore = \"a castle\"")
         evaluate(7, first, t"elsinore.length").contains(t"""\"value\": \"8\"""")
 
+      test(m"a definition is used by a later input through the server")(laterStep())
+
       . assert(_ == true)
 
-      test(m"a compile error is told through the server, and is no failure of the tool"):
+      val errorStep = course.step:
         val answer: Text = evaluate(8, first, t"val ghost: Int = \"hamlet\"")
         (answer.contains(t"rejected"), answer.contains(t"error"), answer.contains(t"isError"))
 
+      test(m"a compile error is told through the server, and is no failure of the tool")
+        (errorStep())
+
       . assert(_ == (true, true, false))
 
-      test(m"a thrown exception is told through the server"):
+      val exceptionStep = course.step:
         val answer: Text = evaluate(9, first, t"""sys.error("something is rotten")""")
 
         ( answer.contains(t"threw"), answer.contains(t"something is rotten"),
           answer.contains(t"java.lang.RuntimeException") )
 
+      test(m"a thrown exception is told through the server")(exceptionStep())
+
       . assert(_ == (true, true, true))
 
-      test(m"printed output is told through the server"):
+      val outputStep = course.step:
         evaluate(10, first, t"""println("the rest is silence")""")
         . contains(t"the rest is silence")
 
+      test(m"printed output is told through the server")(outputStep())
+
       . assert(_ == true)
 
-      test(m"a second session does not see the first's definitions through the server"):
-        call(session, 11, t"open", t"""{"workspace":${quoted(root)}}""")
+      val isolatedStep = course.step:
+        val known: Text = first
+        call(session, 11, t"open", t"""{"workspace":${quoted(served)}}""")
 
         val second: Text =
-          Answering.sessions().seek { each => each.workspace == root && each.name != first }
+          Answering.sessions().seek { each => each.workspace == served && each.name != known }
           . let(_.name).or(t"")
 
         val answer: Text = evaluate(12, second, t"elsinore.length")
         val closed: Text = call(session, 13, t"close", t"""{"session":${quoted(second)}}""")
-        (second != t"", answer.contains(t"rejected"), closed.contains(t"true"))
+        (second != t"", answer.contains(t"rejected"), affirmed(closed))
+
+      test(m"a second session does not see the first's definitions through the server")
+        (isolatedStep())
 
       . assert(_ == (true, true, true))
 
-      test(m"the history and the scope are read through the server"):
+      val readStep = course.step:
         val history: Text =
           call(session, 14, t"history", t"""{"session":${quoted(first)},"last":2}""")
 
@@ -458,32 +577,42 @@ object McpTests extends Suite(m"Flame MCP tests"):
         ( history.contains(t"the rest is silence"), history.contains(t"6*7"),
           scope.contains(t"elsinore"), scope.contains(t"isError") )
 
+      test(m"the history and the scope are read through the server")(readStep())
+
       . assert(_ == (true, false, true, false))
 
-      test(m"a tool which cannot answer says why, after its code"):
+      val unansweredStep = course.step:
         val answer: Text = call(session, 16, t"scope", t"""{"session":"no-such-session"}""")
 
         ( answer.contains(t"isError"),
           answer.contains(t"there is no session called no-such-session") )
 
+      test(m"a tool which cannot answer says why, after its code")(unansweredStep())
+
       . assert(_ == (true, true))
 
-      test(m"the sessions are listed through the server, and one is closed"):
+      val endedStep = course.step:
         val listed: Text = call(session, 17, t"sessions", t"{}")
         val closed: Text = call(session, 18, t"close", t"""{"session":${quoted(first)}}""")
 
-        ( listed.contains(first), closed.contains(t"true"),
+        ( listed.contains(first), affirmed(closed),
           Answering.sessions().exists(_.name == first) )
+
+      test(m"the sessions are listed through the server, and one is closed")(endedStep())
 
       . assert(_ == (true, true, false))
 
     suite(m"What the suite leaves behind"):
-      test(m"no thread the server started for an input is still running when it ends"):
+      val leftoverStep = course.step:
         FlameSessions.stop()
         wait(200)(threads().nil)
         discard(root)
+        discard(served)
         discard(configured)
         discard(unread)
         threads()
+
+      test(m"no thread the server started for an input is still running when it ends")
+        (leftoverStep())
 
       . assert(_ == Nil)
