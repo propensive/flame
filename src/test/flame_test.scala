@@ -149,9 +149,11 @@ object Opened:
 
       closeAll(opened)
 
-// `supervise`, closing whatever the block opened (see `Opened`) once it has finished.
-def isolated[result](block: Monitor ?=> result)(using Threading, Codepoint): result =
-  Opened.closing(supervise(block))
+// `supervise`, closing whatever the block opened (see `Opened`) once it has finished. The
+// threads it is supervised on are ended before it returns, so they are not a test's to account
+// for: a test is to be pure.
+def isolated[result](block: Monitor ?=> result)(using Codepoint): result =
+  caps.unsafe.unsafeDiscardUses(Opened.closing(supervise(block)))
 
 // Mimics a standard-REPL session: `size` references `greeting`, a field of the
 // enclosing object, by simple name (as `var name = …` would be in the Scala REPL).

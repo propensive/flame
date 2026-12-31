@@ -45,6 +45,11 @@ import systems.javaBaseSystem
 import temporaryDirectories.systemTemporaryDirectory
 import threads.platformThreads
 
+// `supervise`, for a benchmark: the threads it is supervised on are ended before it returns, and
+// are nobody's to account for.
+private def supervised[result](block: Monitor ?=> result)(using Codepoint): result =
+  scala.caps.unsafe.unsafeDiscardUses(supervise(block))
+
 // A measurement, not a test: how long a session's FIRST lines take against the same lines
 // repeated, in a JVM that has compiled nothing yet. `make bench` runs it; each run is one fresh
 // JVM, since what it measures is spent only once per process or per session.
@@ -136,7 +141,7 @@ def firstLine(args0: String*): Unit =
     val again: Text = repeat.let(_.toString.tt).or(t"-")
     out.println(String.format("%-64s %8s %8s  %s", line.s, first.toString, again.s, outcome.s))
 
-  supervise:
+  supervised:
     // Opens a session and answers with the way to submit a line to it.
     def open(): Text => Optional[Repl.Reply] =
       if viaSessions then
@@ -291,7 +296,7 @@ def longSession(args0: String*): Unit =
   val samples: List[Text] =
     List(t"1 + 1", t"f1(v0)", t"t\"hello\".length", t"val bad: Int = undefinedName")
 
-  supervise:
+  supervised:
     // A session, and how many lines it holds: every line it did not refuse.
     class Aged():
       val repl = Repl.make[3.9](Repl.Prelude.empty, Repl.Rendering.plain)
@@ -547,7 +552,7 @@ def streamedOutput(args0: String*): Unit =
 
   def millis(nanos: Long): String = "%.1f".format(nanos/1000000.0)
 
-  supervise:
+  supervised:
     def run(report: Boolean): Unit =
       val engine: Scripted = Scripted()
 
