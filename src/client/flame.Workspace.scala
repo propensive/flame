@@ -37,6 +37,10 @@ import soundness.*
 import filesystemBackends.javaBaseFilesystem
 import pyrocosm.{Filing, Tool}
 
+// `soundness.*` also exports an unrelated `ui` (synesthesia's annotation), so Flame's own
+// flags and settings are named explicitly: an explicit import beats the wildcard.
+import flame.ui
+
 // What a launch of the REPL is configured with. Every key is a `Setting` (`flame.ui`), read
 // through the cascade every Pyrocosm tool shares: its flag, then the `flame.*` system property,
 // the `FLAME_*` environment variable, the project's `.pyrocosm/flame/config.tel` — in the

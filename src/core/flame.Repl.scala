@@ -1712,6 +1712,9 @@ class Repl[version <: Scalac.Versions]
 
   val session: Long = ReplBridge.freshSession()
 
+  // The lines this session has been submitted (`react`), with what each was answered.
+  val inputs: Inputs = Inputs()
+
   // The compiler is the one in Flame's own classloader, as it was before anthology could give it
   // a classloader of its own (Soundness 0.84.0): a warm session has a front end, which probes
   // type in (see `typed`), only when its compiler is shared, and a line's macros are found
@@ -3810,11 +3813,43 @@ class Repl[version <: Scalac.Versions]
   // Soundness's advice on it (see `pendingAdvice`), which takes seconds to find. Without `onPush`
   // the reply waits for it; with it, the reply is the plain rejection at once, preceded by an
   // `Advising` and followed, when the advice is in, by an `Advised`.
+  //
+  // Every line which is submitted is recorded among the session's `inputs`, from when it begins
+  // to the reply it is answered with, whichever front-end submitted it.
   def react
     ( id:       Int,
       code:     Text,
       onOutput: Text => Unit                 = _ => (),
       onPush:   Optional[Repl.Reply => Unit] = Unset )
+    ( using Monitor, System, Probate )
+  :   Repl.Reply logs Compiler.Event =
+
+    settle(inputs.begin(code), id, onOutput, onPush)
+
+  // Answers the input `entry`, which its caller has begun (`Inputs#begin`) so as to have it
+  // before it is answered: its number is then known while it runs, and so is what it has
+  // printed so far.
+  def settle
+    ( entry:    Inputs.Entry,
+      id:       Int,
+      onOutput: Text => Unit                 = _ => (),
+      onPush:   Optional[Repl.Reply => Unit] = Unset )
+    ( using Monitor, System, Probate )
+  :   Repl.Reply logs Compiler.Event =
+
+    try
+      val reply: Repl.Reply = answer(id, entry.code, onOutput, onPush)
+      inputs.end(entry, reply)
+      reply
+    catch case error: Throwable =>
+      inputs.end(entry, Unset)
+      throw error
+
+  private def answer
+    ( id:       Int,
+      code:     Text,
+      onOutput: Text => Unit,
+      onPush:   Optional[Repl.Reply => Unit] )
     ( using Monitor, System, Probate )
   :   Repl.Reply logs Compiler.Event =
 

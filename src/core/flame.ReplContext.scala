@@ -68,6 +68,9 @@ object ReplContext:
   def set(session: Long, values: Values): Unit = registry.revise(_.define(session, values))
   def clear(session: Long): Unit = registry.revise(_.omit(session))
 
+  // What has been reported for a session, if anything has.
+  def of(session: Long): Optional[Values] = registry().at(session)
+
   private def current: Optional[Values] = registry().at(ReplBridge.currentSession())
 
   // The JVM's own view, through ambience rather than `java.lang.System` directly: these are the

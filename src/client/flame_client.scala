@@ -95,6 +95,10 @@ object ui:
   val History: Setting of Text =
     Setting[Text](t"history", t"how many lines of the project's prompt history to keep (100)")
 
+  // The MCP server: `mcp-port` is the port the daemon serves it on, from its start, where it
+  // is to have one of its own.
+  val McpPort: Tool.PortSetting = flame.McpServer.listening
+
   // The lists: on the command line, their entries are separated by `:`; in a file, each is a
   // line. A list from the command line replaces one a file configures.
   val Set: Setting of Text =
@@ -213,8 +217,8 @@ private def prepareWeb(using Monitor, Probate): WebRepl.Served =
 
 // Flame as Pyrocosm's `Tool`: the name of the command and of its configuration directories
 // (`.pyrocosm/flame/config.tel` in a project, `~/.config/flame/config.tel` for the user), the prose
-// that opens its manpage, the web front-end the daemon can keep serving, and the sessions it
-// always holds. `Flame.standard` (in
+// that opens its manpage, the web front-end the daemon can keep serving, the sessions it
+// always holds, and the MCP server it always serves (`McpServer`). `Flame.standard` (in
 // `Client.run`) gives flame the subcommands every Pyrocosm tool shares — `about`, `install`, `quit`
 // and `--version` — ahead of flame's own dispatch. Capitalised because `flame` is the package.
 val Flame: Tool =
@@ -224,7 +228,7 @@ val Flame: Tool =
         t"Scala 3 read-eval-print loop. It runs in the terminal, or in a browser through " +
         t"its web front-end, and a session is the same one in both.",
       web      = FlameWeb,
-      services = List(FlameSessions) )
+      services = List(FlameSessions, flame.McpServer.service) )
 
 // One flag per `/set`/`/language` setting, so every setting is enabled by name —
 // `flame --experimental --captureChecking`. Derived from the single list in `Repl.settings`, so the

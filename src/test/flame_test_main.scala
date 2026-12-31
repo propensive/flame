@@ -38,4 +38,4 @@ import pyrocosm.Harness
 // `pyrocosm.Harness`): `make test-plain` and CI use it; `fume run -c <test jar>` remains the
 // full experience.
 @main
-def runTests(): Unit = Harness.main(scala.Array(), Tests)
+def runTests(): Unit = Harness.main(scala.Array(), Tests, McpTests)

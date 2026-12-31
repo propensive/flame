@@ -339,6 +339,8 @@ object flame extends Project:
       settings.clientDeps(deps.soundness())
       :+ mvn"dev.propensive:pyrocosm-terminal:${deps.pyrocosm()}"
       :+ mvn"dev.propensive:pyrocosm-cli:${deps.pyrocosm()}"
+      :+ mvn"dev.propensive:pyrocosm-mcp:${deps.pyrocosm()}"       // the service an MCP server is served by
+      :+ settings.component(deps.soundness())("synesthesia-core")  // the MCP server
 
     // Flame's own version, as `flame about` and `flame --version` report it: see
     // `settings.buildVersion`. Written into THIS module's resources, since the `Tool` descriptor
@@ -347,10 +349,15 @@ object flame extends Project:
     def buildVersion = Task.Input(settings.buildVersion(Task.env))
     def buildDate = Task.Input(settings.buildDate(Task.env))
 
+    // The MCP server's documentation, `doc/mcp.md`, travels in the jar as `flame/mcp.md`, which
+    // the server serves as the `flame://docs` resource.
+    def documentation = Task.Source(mill.api.BuildCtx.workspaceRoot / "doc" / "mcp.md")
+
     override def resources = Task:
       val directory = Task.dest / "META-INF" / "pyrocosm" / "flame"
       os.write.over(directory / "version", buildVersion() + "\n", createFolders = true)
       os.write.over(directory / "date", buildDate() + "\n", createFolders = true)
+      os.copy.over(documentation().path, Task.dest / "flame" / "mcp.md", createFolders = true)
       super.resources() ++ Seq(PathRef(Task.dest))
 
   // The web front-end's parts: what a serving of the web REPL shares between its pages, and
