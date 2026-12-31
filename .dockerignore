@@ -17,5 +17,9 @@ doc
 **/*.md
 LICENSE
 
+# The MCP server's documentation is in the client's jar, as the resource `flame/mcp.md`, which
+# the server serves: a change to it is a change to what is built.
+!doc/mcp.md
+
 # The pinned commit of propensive/.github runs the scripts around a build, not the build.
 etc/github-ref

@@ -59,6 +59,16 @@ port 8192
 serve
 ```
 
+## Agents
+
+Flame's daemon is a [Model Context Protocol](https://modelcontextprotocol.io/) server, through
+which an agent uses the REPL as a person does: it opens a session for a project or joins one
+there is, submits code to it, and reads what came back. The machine's Pyrocosm hub serves its
+tools with every other Pyrocosm tool's, at `http://localhost:8090/mcp`, as `flame_evaluate`,
+`flame_sessions` and the rest. A session is the same one whoever is in it: one an agent opens
+is there for `flame --join`, and an agent may submit to one a person started.
+[doc/mcp.md](../doc/mcp.md) lists the tools.
+
 ## Modules
 
 `core`, `web` and `client` are released to GitHub Releases under `dev.propensive` (as
@@ -68,7 +78,8 @@ serve
   depends on `org.scala-lang:scala3-compiler_3` in addition to its Soundness components.
 - **`web`** — the web front-end's parts (`flame.WebRepl`) and the REST API, driving the same `core`
   engine; `client` serves them, as `flame serve`.
-- **`client`** — the interactive front-end library: `flame.Client.run` and its command dispatch.
+- **`client`** — the interactive front-end library: `flame.Client.run` and its command dispatch,
+  and the MCP server (`flame.McpServer`), which the daemon serves from its start.
   `flame listen <port>` runs a REPL server; bare `flame` is a terminal REPL in the daemon's
   sessions, which the web front-end's pages and its REST API are in too.
 - **`launcher`** — the invocation point, alone in its own module: just

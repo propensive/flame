@@ -78,6 +78,12 @@ object Sessions:
   enum Opening:
     case Created, Exists, Taken
 
+  // What became of asking for a session to be closed (`Sessions#end`): it was closed; or there
+  // is none of that name; or a connection is on it, whose session it is to leave, and it was
+  // left as it was.
+  enum Ending:
+    case Closed, Missing, Held
+
 // `frontend` says the connections are a front-end's, which shows what the server pushes of its own
 // accord, rather than a client's that expects only answers to what it asked. Each session a
 // connection opens is then warmed up in the background (see `Repl#prime`), its progress pushed as
@@ -177,6 +183,33 @@ class Sessions[version <: Scalac.Versions]
         val repl: Repl[version] = Repl.make[version](Repl.Prelude.empty, rendering, developer)
         registry(_.put(name, repl))
         Sessions.Opening.Created
+
+  // How many connections are on the session `name`.
+  def holding(name: Text): Int = lock(holders(_.lookup(name, 0)))
+
+  // Closes the session `name` and forgets it, giving its name back, unless a connection is on
+  // it: for whoever started a session which is nobody's own (`create`, as `lasting`), and has
+  // done with it. As in `release`, it is forgotten under the lock and closed outside it.
+  def end(name: Text): Sessions.Ending =
+    val found: Optional[Repl[version]] | Sessions.Ending = lock:
+      if !registry(_.holds(name)) then Sessions.Ending.Missing
+      else if holders(_.lookup(name, 0)) > 0 then Sessions.Ending.Held
+      else
+        val forgotten: Optional[Repl[version]] = registry(_.pull(name, Unset))
+        anonymous(_.pull(name, false))
+        holders(_.pull(name, 0))
+        if forgotten.present then Names.shared.release(name)
+        forgotten
+
+    found match
+      case ending: Sessions.Ending => ending
+
+      case repl: Repl[?] =>
+        repl.dispose()
+        Sessions.Ending.Closed
+
+      case _ =>
+        Sessions.Ending.Missing
 
   // Closes every session (see `Repl#close`) and forgets them all, giving the name of each back:
   // without this, each session's warm compiler stays alive for as long as the process does.
