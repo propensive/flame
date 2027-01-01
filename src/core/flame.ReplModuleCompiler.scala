@@ -198,7 +198,7 @@ class ReplModuleCompiler extends dtd.Compiler:
           val source = SourceFile.virtual("<repl-module>", "")
           val info = CompilationUnitInfo(source.file, () => None)
 
-          Some(CompilationUnit(source, packageTree, forceTrees = true, info)(using unitCtx))
+          Some(CompilationUnit(info, packageTree, forceTrees = true)(using unitCtx))
 
         case other =>
           Some(other)

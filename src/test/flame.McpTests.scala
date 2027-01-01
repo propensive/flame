@@ -342,9 +342,9 @@ object McpTests extends Suite(m"Flame MCP tests"):
 
       val theirsStep = course.step:
         val sessions: Sessions[3.9] = FlameSessions.sessions
-        val connection: sessions.Connection = supervise(sessions.connection(_ => ()))
+        val connection: sessions.Connection = isolated(sessions.connection(_ => ()))
 
-        supervise:
+        isolated:
           connection.respond(Repl.Request.Join(1, first))
           connection.respond(Repl.Request.Submit(2, t"val theirs = 7"))
 

@@ -195,12 +195,15 @@ object Answering:
     val entry: Inputs.Entry = repl.inputs.begin(code)
     val flight: Flight = Flight(session, repl, entry)
 
+    // The threads the input is supervised on are that thread's own, and ended with it: they
+    // are nobody's to account for.
     val runnable: Runnable = caps.unsafe.unsafeAssumePure: () =>
       try
-        unsafely:
-          supervise:
-            repl.settle(entry, entry.ordinal, chunk => entry.print(chunk))
-            ()
+        caps.unsafe.unsafeDiscardUses:
+          unsafely:
+            supervise:
+              repl.settle(entry, entry.ordinal, chunk => entry.print(chunk))
+              ()
       catch case _: Throwable => if entry.running then repl.inputs.end(entry, Unset)
       finally flight.end()
 
@@ -275,7 +278,11 @@ object Answering:
 
     val found: Repl[3.9] = repl(session)
     val place: Int = offset.or(code.length).max(0).min(code.length)
-    val all: List[Repl.CompletionItem] = unsafely(supervise(found.completionsAt(code, place)))
+
+    // Supervised on threads which are ended before the candidates are returned.
+    val all: List[Repl.CompletionItem] =
+      caps.unsafe.unsafeDiscardUses(unsafely(supervise(found.completionsAt(code, place))))
+
     val some: List[Repl.CompletionItem] = all.keep(limit.or(offered).max(0))
 
     // Fuel's line about each, from the index of the project the session is in.

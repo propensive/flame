@@ -2564,7 +2564,9 @@ class Repl[version <: Scalac.Versions]
 
   private def runPrimer(cold: Boolean)(using System, Probate): Unit = mute[Compiler.Event]:
     // An orphan monitor, for the reason the warm session has one (see `CompilerSession`).
-    given monitor: Monitor = caps.unsafe.unsafeAssumePure(parasite.unsupervised.orphanMonitor)
+    given monitor: Monitor =
+      caps.unsafe.unsafeAssumePure:
+        caps.unsafe.unsafeDiscardUses(parasite.unsupervised.orphanMonitor)
 
     try
       // The session's own part comes first: it is what the user's first line needs most, and on
@@ -2837,7 +2839,11 @@ class Repl[version <: Scalac.Versions]
 
     mute[Compiler.Event]:
       import strategies.throwUnsafely
-      given monitor: Monitor = caps.unsafe.unsafeAssumePure(parasite.unsupervised.orphanMonitor)
+
+      given monitor: Monitor =
+        caps.unsafe.unsafeAssumePure:
+          caps.unsafe.unsafeDiscardUses(parasite.unsupervised.orphanMonitor)
+
       val scratch: Path on Linux = temporaryDirectory/Uuid()(using capricious.Random.secure)
 
       try
